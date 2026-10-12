@@ -3241,6 +3241,15 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
                                              1000000000);
                 if (padding < -INT_MAX || padding > INT_MAX)
                     padding = 0;
+                // IAMF trims in band: its Audio Frame OBUs carry the start
+                // and end trims and the decoder drops those samples itself.
+                // A muxer following the A_IAMF mapping restates that trim as
+                // DiscardPadding for players that cannot decode the track,
+                // so applying it here would trim twice. CodecDelay is still
+                // subtracted from the timestamps above: it only places the
+                // first kept sample at 0, as for Opus.
+                if (strcmp(stream->codec->codec, "iamf") == 0)
+                    padding = 0;
                 int start = 0, end = 0;
                 if (padding < 0 && i == 0)
                     start = -padding;
