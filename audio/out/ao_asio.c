@@ -338,8 +338,11 @@ static int asio_load_driver(struct mp_log *log, const char *wanted_utf8,
 // cycle after start() the driver plays the half the host filled on the
 // "previous" callback, which nobody wrote: without this, the first period
 // carries garbage (seen as values up to 3e38 and NaNs, a loud burst). Also
-// called before every restart so a resume never replays stale audio. Only
-// valid while the driver is stopped (no bufferSwitch can run concurrently).
+// called before audio_start() after a reset (seek, track change), so the
+// restart never replays pre-reset audio. Not on unpause: the half filled
+// before the pause holds a block mpv has already handed over and must still
+// play. Only valid while the driver is stopped (no bufferSwitch can run
+// concurrently).
 static void asio_zero_buffers(struct asio_state *s)
 {
     size_t bytes = (size_t)s->buffer_size * sample_bytes(s->sample_type);
@@ -382,8 +385,19 @@ static void cb_buffer_switch(long idx, ASIOBool direct)
     for (int c = 0; c < s->num_used; c++)
         planes[c] = s->temp_planar[c];
 
-    ao_read_data(s->ao, planes, s->buffer_size, out_time, NULL,
-                 /* pad_silence= */ true, /* blocking= */ false);
+    int got = ao_read_data(s->ao, planes, s->buffer_size, out_time, NULL,
+                           /* pad_silence= */ true, /* blocking= */ false);
+    // A nonblocking read returns 0 without touching the planes when mpv's
+    // audio lock is busy: silence what it did not write, or the previous
+    // block (from before a seek or pause, too) would play again.
+    if (got < s->buffer_size) {
+        if (got < 0)
+            got = 0;
+        for (int c = 0; c < s->num_used; c++) {
+            memset(s->temp_planar[c] + got, 0,
+                   (size_t)(s->buffer_size - got) * sizeof(float));
+        }
+    }
 
     for (int c = 0; c < s->num_used; c++) {
         s->convert_fn(s->buffer_infos[c].buffers[idx],
@@ -824,7 +838,6 @@ static bool audio_set_pause(struct ao *ao, bool paused)
         atomic_store(&s->state_flag, ASIO_STATE_PAUSED);
         IASIO_Stop(s->iasio);
     } else {
-        asio_zero_buffers(s);
         atomic_store(&s->state_flag, ASIO_STATE_RUNNING);
         ASIOError err = IASIO_Start(s->iasio);
         if (err != ASE_OK) {
