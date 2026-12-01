@@ -103,6 +103,10 @@ struct asio_state {
     // Runtime flags
     _Atomic int state_flag;          // enum asio_state_flag
     _Atomic bool supports_output_ready;
+    // Half the last running bufferSwitch filled (0/1), -1 when neither holds
+    // a pending block (after createBuffers or a reset). Written by the
+    // callback, read while the driver is stopped.
+    _Atomic int last_filled;
     bool com_initialized;
     bool driver_inited;              // IASIO::init() succeeded
     bool buffers_created;            // IASIO::createBuffers() succeeded
@@ -333,6 +337,44 @@ static int asio_load_driver(struct mp_log *log, const char *wanted_utf8,
     return 0;
 }
 
+// Clear both halves of every output double buffer. Drivers are not required
+// to zero them (JackRouter allocates them uninitialised), and on the first
+// cycle after start() the driver plays the half the host filled on the
+// "previous" callback, which nobody wrote: without this, the first period
+// carries garbage (seen as values up to 3e38 and NaNs, a loud burst). Also
+// called before audio_start() after a reset (seek, track change), so the
+// restart never replays pre-reset audio. Not on unpause: the half filled
+// before the pause holds a block mpv has already handed over and must still
+// play (asio_stage_pending_block()). Only valid while the driver is stopped
+// (no bufferSwitch can run concurrently).
+static void asio_zero_buffers(struct asio_state *s)
+{
+    size_t bytes = (size_t)s->buffer_size * sample_bytes(s->sample_type);
+    for (int c = 0; c < s->num_used; c++) {
+        for (int h = 0; h < 2; h++) {
+            if (s->buffer_infos[c].buffers[h])
+                memset(s->buffer_infos[c].buffers[h], 0, bytes);
+        }
+    }
+}
+
+// Before restarting after a pause. The ASIO SDK starts with bufferSwitch(0)
+// while half 1 is already being output, so the block mpv handed over last
+// plays on resume only if it sits in half 1. When the last callback filled
+// half 0, copy that block into half 1: it plays first, and the callback then
+// refills half 0 with the next one. Only valid while the driver is stopped.
+static void asio_stage_pending_block(struct asio_state *s)
+{
+    if (atomic_load(&s->last_filled) != 0)
+        return;
+    size_t bytes = (size_t)s->buffer_size * sample_bytes(s->sample_type);
+    for (int c = 0; c < s->num_used; c++) {
+        memcpy(s->buffer_infos[c].buffers[1], s->buffer_infos[c].buffers[0],
+               bytes);
+    }
+    atomic_store(&s->last_filled, 1);
+}
+
 // ---------- ASIO host callbacks (driver -> us) ----------
 
 static void cb_buffer_switch(long idx, ASIOBool direct)
@@ -350,6 +392,11 @@ static void cb_buffer_switch(long idx, ASIOBool direct)
             memset(s->buffer_infos[c].buffers[idx], 0,
                    (size_t)s->buffer_size * bytes_per_sample);
         }
+        // A last switch can land between PAUSED and IASIO_Stop() returning:
+        // this silent half is now the pending one, and the block before it
+        // has been handed to the output. Record it so resume stages silence,
+        // not that block a second time.
+        atomic_store(&s->last_filled, (int)idx);
         return;
     }
 
@@ -364,13 +411,27 @@ static void cb_buffer_switch(long idx, ASIOBool direct)
     for (int c = 0; c < s->num_used; c++)
         planes[c] = s->temp_planar[c];
 
-    ao_read_data(s->ao, planes, s->buffer_size, out_time, NULL,
-                 /* pad_silence= */ true, /* blocking= */ false);
+    int got = ao_read_data(s->ao, planes, s->buffer_size, out_time, NULL,
+                           /* pad_silence= */ false, /* blocking= */ false);
+    // Silence what the read did not write (underrun, EOF, and a busy audio
+    // lock, where a nonblocking read returns 0 without touching the planes:
+    // the previous block, from before a seek too, would play again). Done
+    // here rather than by pad_silence, which would not cover the busy lock.
+    if (got < s->buffer_size) {
+        if (got < 0)
+            got = 0;
+        for (int c = 0; c < s->num_used; c++) {
+            memset(s->temp_planar[c] + got, 0,
+                   (size_t)(s->buffer_size - got) * sizeof(float));
+        }
+    }
 
     for (int c = 0; c < s->num_used; c++) {
         s->convert_fn(s->buffer_infos[c].buffers[idx],
                       s->temp_planar[c], s->buffer_size, 1.0f);
     }
+
+    atomic_store(&s->last_filled, (int)idx);
 
     if (atomic_load(&s->supports_output_ready))
         IASIO_OutputReady(s->iasio);
@@ -742,6 +803,8 @@ static int init(struct ao *ao)
         goto fail;
     }
     s->buffers_created = true;
+    asio_zero_buffers(s);
+    atomic_store(&s->last_filled, -1);
 
     if (IASIO_GetLatencies(s->iasio, &s->input_lat, &s->output_lat) != ASE_OK) {
         MP_WARN(ao, "IASIO::getLatencies failed; assuming output_lat=0\n");
@@ -781,6 +844,8 @@ fail:
 static void audio_start(struct ao *ao)
 {
     struct asio_state *s = ao->priv;
+    asio_zero_buffers(s);
+    atomic_store(&s->last_filled, -1);
     atomic_store(&s->state_flag, ASIO_STATE_RUNNING);
     ASIOError err = IASIO_Start(s->iasio);
     if (err != ASE_OK) {
@@ -804,6 +869,7 @@ static bool audio_set_pause(struct ao *ao, bool paused)
         atomic_store(&s->state_flag, ASIO_STATE_PAUSED);
         IASIO_Stop(s->iasio);
     } else {
+        asio_stage_pending_block(s);
         atomic_store(&s->state_flag, ASIO_STATE_RUNNING);
         ASIOError err = IASIO_Start(s->iasio);
         if (err != ASE_OK) {
