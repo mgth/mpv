@@ -333,6 +333,24 @@ static int asio_load_driver(struct mp_log *log, const char *wanted_utf8,
     return 0;
 }
 
+// Clear both halves of every output double buffer. Drivers are not required
+// to zero them (JackRouter allocates them uninitialised), and on the first
+// cycle after start() the driver plays the half the host filled on the
+// "previous" callback, which nobody wrote: without this, the first period
+// carries garbage (seen as values up to 3e38 and NaNs, a loud burst). Also
+// called before every restart so a resume never replays stale audio. Only
+// valid while the driver is stopped (no bufferSwitch can run concurrently).
+static void asio_zero_buffers(struct asio_state *s)
+{
+    size_t bytes = (size_t)s->buffer_size * sample_bytes(s->sample_type);
+    for (int c = 0; c < s->num_used; c++) {
+        for (int h = 0; h < 2; h++) {
+            if (s->buffer_infos[c].buffers[h])
+                memset(s->buffer_infos[c].buffers[h], 0, bytes);
+        }
+    }
+}
+
 // ---------- ASIO host callbacks (driver -> us) ----------
 
 static void cb_buffer_switch(long idx, ASIOBool direct)
@@ -742,6 +760,7 @@ static int init(struct ao *ao)
         goto fail;
     }
     s->buffers_created = true;
+    asio_zero_buffers(s);
 
     if (IASIO_GetLatencies(s->iasio, &s->input_lat, &s->output_lat) != ASE_OK) {
         MP_WARN(ao, "IASIO::getLatencies failed; assuming output_lat=0\n");
@@ -781,6 +800,7 @@ fail:
 static void audio_start(struct ao *ao)
 {
     struct asio_state *s = ao->priv;
+    asio_zero_buffers(s);
     atomic_store(&s->state_flag, ASIO_STATE_RUNNING);
     ASIOError err = IASIO_Start(s->iasio);
     if (err != ASE_OK) {
@@ -804,6 +824,7 @@ static bool audio_set_pause(struct ao *ao, bool paused)
         atomic_store(&s->state_flag, ASIO_STATE_PAUSED);
         IASIO_Stop(s->iasio);
     } else {
+        asio_zero_buffers(s);
         atomic_store(&s->state_flag, ASIO_STATE_RUNNING);
         ASIOError err = IASIO_Start(s->iasio);
         if (err != ASE_OK) {
