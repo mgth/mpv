@@ -392,6 +392,11 @@ static void cb_buffer_switch(long idx, ASIOBool direct)
             memset(s->buffer_infos[c].buffers[idx], 0,
                    (size_t)s->buffer_size * bytes_per_sample);
         }
+        // A last switch can land between PAUSED and IASIO_Stop() returning:
+        // this silent half is now the pending one, and the block before it
+        // has been handed to the output. Record it so resume stages silence,
+        // not that block a second time.
+        atomic_store(&s->last_filled, (int)idx);
         return;
     }
 
