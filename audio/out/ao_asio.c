@@ -731,23 +731,55 @@ static int init(struct ao *ao)
     }
     int avail = (int)s->num_out - s->channel_offset;
 
-    // Channel layout negotiation: advertise the full waveext set (mono up to
-    // 9.1.6, including 5.1.4 and 7.1.4 height layouts) so spatial inputs
-    // (Atmos beds + objects rendered to N speakers) aren't downmixed to 7.1
-    // before they reach the driver. waveext also forces a stable, well-known
-    // channel order that ASIO drivers expose on their physical outputs.
-    // mp_chmap_from_channels only knows layouts up to 7.1 (default_layouts[]
-    // stops at 8) so it would otherwise cap the negotiated output at 8 ch.
-    struct mp_chmap_sel chmap_sel = {0};
-    mp_chmap_sel_add_waveext(&chmap_sel);
-    // Also accept any chmap that fits the available physical outputs — covers
-    // unusual driver configurations (e.g. 24-ch MOTU surfaces).
-    if (avail > 0)
-        chmap_sel.allow_any = true;
-    if (!ao_chmap_sel_adjust(ao, &chmap_sel, &ao->channels)) {
-        MP_ERR(ao, "Could not negotiate a channel layout within the %d "
-               "available ASIO output channels\n", avail);
-        goto fail;
+    // Channel layout negotiation. A layout that fits the outputs left after
+    // channel-offset is taken as it is, in its own channel order: that covers
+    // the height layouts (5.1.4, 7.1.4, 9.1.6) a spatial render produces, and
+    // positionless N-channel maps on large interfaces, neither of which
+    // mp_chmap_from_channels() (capped at 7.1) would give.
+    // A layout with more channels than that must not reach the driver:
+    // getChannelInfo/createBuffers fail on a channel it does not have and the
+    // file would play without audio. Offer only what fits and let mpv mix
+    // down to it.
+    if (ao->channels.num > avail && mp_chmap_is_unknown(&ao->channels)) {
+        // Positionless (by-index) audio has no layout to mix down to: keep
+        // the first channels that fit, as the resampler does by position.
+        MP_WARN(ao, "The audio has %d channels without positions but only %d "
+                "ASIO outputs are available: the last %d are dropped\n",
+                ao->channels.num, avail, ao->channels.num - avail);
+        mp_chmap_set_unknown(&ao->channels, avail);
+    } else {
+        void *tmp = talloc_new(NULL);
+        struct mp_chmap_sel chmap_sel = {.tmp = tmp};
+        if (ao->channels.num <= avail) {
+            mp_chmap_sel_add_any(&chmap_sel);
+        } else {
+            struct mp_chmap map;
+            void *iter = NULL;
+            mp_ch_layout_tuple *layout;
+            while ((layout = mp_iterate_builtin_layouts(&iter))) {
+                if (mp_chmap_from_str(&map, bstr0((*layout)[1])) &&
+                    map.num <= avail)
+                    mp_chmap_sel_add_map(&chmap_sel, &map);
+            }
+            // The height layouts have no built-in name.
+            static const char *const height[] = {
+                "fl-fr-fc-lfe-bl-br-tfl-tfr-tbl-tbr",                       // 5.1.4
+                "fl-fr-fc-lfe-bl-br-sl-sr-tfl-tfr-tbl-tbr",                 // 7.1.4
+                "fl-fr-fc-lfe-bl-br-sl-sr-flc-frc-tfl-tfr-tsl-tsr-tbl-tbr", // 9.1.6
+            };
+            for (int n = 0; n < MP_ARRAY_SIZE(height); n++) {
+                if (mp_chmap_from_str(&map, bstr0(height[n])) &&
+                    map.num <= avail)
+                    mp_chmap_sel_add_map(&chmap_sel, &map);
+            }
+        }
+        bool ok = ao_chmap_sel_adjust(ao, &chmap_sel, &ao->channels);
+        talloc_free(tmp);
+        if (!ok || ao->channels.num > avail) {
+            MP_ERR(ao, "Could not negotiate a channel layout within the %d "
+                   "available ASIO output channels\n", avail);
+            goto fail;
+        }
     }
     s->num_used = ao->channels.num;
     MP_VERBOSE(ao, "Using %d channels starting at physical channel %d\n",
