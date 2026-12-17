@@ -19,7 +19,7 @@
 // SDK headers, taken under the GPLv3 half of the SDK's dual licence (since
 // 2025-10-15; the other half is Steinberg's proprietary licence, which mpv
 // cannot use). ao_asio is therefore gated on -Dgpl=true, and an LGPL build
-// has no ASIO output. See DOCS/contribute.md and the Copyright file.
+// has no ASIO output. See the Copyright file.
 //
 // Everything the ABI defines — types, structs, enums, sample-type and
 // selector constants — comes from the SDK's <asio.h>. What follows is the
