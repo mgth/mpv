@@ -366,6 +366,11 @@ static void refresh_codec_profile(struct priv *p)
 
     uint8_t bed[MP_NUM_CHANNELS];
     uint32_t bedn = p->dl->bed_layout(p->renderer, bed, MP_NUM_CHANNELS);
+    /* A bed that does not fit is reported by its count alone, with nothing
+     * written (same convention as channel_layout): show it as no bed rather
+     * than read past the array. */
+    if (bedn > MP_NUM_CHANNELS)
+        bedn = 0;
     /* FNV-1a fingerprint of the bed labels and the engine's label, so a bed
      * or label change (same object count) still triggers a rebuild. */
     unsigned bed_sig = 2166136261u;
