@@ -179,6 +179,7 @@ struct priv {
     size_t iamf_config_len;
     bool iamf_config_pending;
     int host_decoder_idx;       // HOST_DEC_LAVC (PCM) or HOST_DEC_SPDIF (passthrough)
+    bool spdif_refused;         // the output refused a bitstream (ADCTRL_SET_SPDIF_ALLOWED)
     struct mp_decoder *native;  // lazily-created native child decoder for host mode
     int active_path;            // PATH_* of the last packet, for clean transitions
     struct mp_frame *probe_packets; // packets retained while classifying the source
@@ -494,13 +495,17 @@ static bool try_create_child(struct mp_filter *da, struct priv *p,
 /* Lazily create the native child decoder for host mode, picking the right driver
  * + decoder for the codec via mpv's normal selection (so e.g. dts → "dca"). With
  * host-decoder=spdif, request bitstream passthrough for this codec; if that is
- * not available, fall back to lavc rather than leaving the track undecodable. */
+ * not available, or the audio output has refused a bitstream and the player
+ * has fallen back to PCM, use lavc rather than leave the track undecodable. */
 static bool ensure_native_child(struct mp_filter *da, struct priv *p)
 {
     if (p->native)
         return true;
 
-    if (p->host_decoder_idx == HOST_DEC_SPDIF) {
+    if (p->host_decoder_idx == HOST_DEC_SPDIF && p->spdif_refused) {
+        MP_WARN(da, "the audio output refused the %s bitstream; using lavc\n",
+                p->codec->codec);
+    } else if (p->host_decoder_idx == HOST_DEC_SPDIF) {
         /* select_spdif_codec only enables passthrough for codecs listed in its
          * `pref`; pass this codec so the explicit choice takes effect. */
         struct mp_decoder_list *sel = select_spdif_codec(p->codec->codec, p->codec->codec);
@@ -526,6 +531,21 @@ static bool ensure_native_child(struct mp_filter *da, struct priv *p)
         return false;
     }
     return true;
+}
+
+/* The player's PCM fallback: when the audio output refuses a bitstream it
+ * recreates the decoder with passthrough off. The wrapper says so right after
+ * create(), before the first packet and so before the native child exists. */
+static int control(struct mp_filter *da, enum dec_ctrl cmd, void *arg)
+{
+    struct priv *p = da->priv;
+    if (cmd != ADCTRL_SET_SPDIF_ALLOWED)
+        return CONTROL_UNKNOWN;
+    p->spdif_refused = !*(bool *)arg;
+    if (p->spdif_refused && p->host_decoder_idx == HOST_DEC_SPDIF)
+        MP_VERBOSE(da, "passthrough is off for this track: host mode will "
+                       "decode to PCM\n");
+    return CONTROL_OK;
 }
 
 static void clear_probe_packets(struct priv *p)
@@ -1163,6 +1183,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
         p->source_classified = true;
     }
     p->public.f = da;
+    p->public.control = control;
 
     MP_VERBOSE(da, "input profile: %s (early spatial=%s)\n",
                codec->codec_profile ? codec->codec_profile : "unknown",

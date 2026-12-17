@@ -2334,7 +2334,9 @@ Audio
 
 ``--ad-orender-host-decoder=<lavc|spdif>``
     In ``host`` mode, decode to PCM with FFmpeg (``lavc``, default) or pass
-    the compressed stream through to a receiver (``spdif``).
+    the compressed stream through to a receiver (``spdif``). If the audio
+    output does not take the compressed stream, it is decoded to PCM, as with
+    ``--audio-spdif``.
 
 ``--ad=iamf-iec61937``
     Do not decode an IAMF track: carry it as bursts of a private IEC 61937

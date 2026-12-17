@@ -84,6 +84,10 @@ enum dec_ctrl {
     // struct mp_aframe*: this frame of the decoder's is about to be handed
     // to the audio output (ad_iamf_iec61937.c)
     ADCTRL_IAMF_BURST_SENT,
+    // bool*: whether the decoder may output a compressed bitstream; false
+    // once the audio output has refused one (sent right after creation, to a
+    // decoder that makes that choice itself: ad_orender.c)
+    ADCTRL_SET_SPDIF_ALLOWED,
 };
 
 int mp_decoder_wrapper_control(struct mp_decoder_wrapper *d,

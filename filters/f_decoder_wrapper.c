@@ -577,6 +577,13 @@ static bool reinit_decoder(struct priv *p)
             p->decoder->control(p->decoder->f, VDCTRL_SET_EXTRA_HW_FRAMES,
                                 &extra_hw_frames);
         }
+        if (p->codec->type == STREAM_AUDIO) {
+            mp_mutex_lock(&p->cache_lock);
+            bool spdif_allowed = p->try_spdif;
+            mp_mutex_unlock(&p->cache_lock);
+            p->decoder->control(p->decoder->f, ADCTRL_SET_SPDIF_ALLOWED,
+                                &spdif_allowed);
+        }
     }
 
     update_cached_values(p);
