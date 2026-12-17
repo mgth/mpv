@@ -2284,6 +2284,75 @@ Audio
         This and enabling passthrough via ``--ad`` are deprecated in favor of
         using ``--audio-spdif=dts-hd``.
 
+``--ad=orender``
+    Decode and render spatial audio through the Omniphony engine (the
+    ``orender`` library), which mpv loads at run time. It applies to TrueHD,
+    E-AC-3, AC-3, DTS and IAMF tracks; other tracks, and every track when the
+    library cannot be loaded, are decoded as usual. The output is PCM for the
+    speaker layout of the engine's configuration, so audio filters and any
+    audio output work with it. Only present in builds with ``-Dorender``.
+    Because it is selected by name and takes whole codecs, it is not listed by
+    ``--ad=help``.
+
+    The engine is configured by its own file, shared with the other Omniphony
+    programs (``~/.config/omniphony/config.yaml`` on Linux). The options below
+    only override it for this run of mpv.
+
+``--ad-orender-library=<path>``
+    Path of the ``orender`` library. Without it mpv uses, in this order, the
+    ``ORENDER_LIBRARY`` environment variable, the library the Omniphony Studio
+    installed for the user, the one next to the mpv executable, and (not on
+    Windows) the system's. A path given here or in the environment variable
+    is final: if that library cannot be used, no other is tried.
+
+``--ad-orender-config=<path>``
+    Engine configuration file to use instead of the shared one.
+
+``--ad-orender-bridge-path=<path>``
+    Decoder bridge the engine loads, or several as a path list in the
+    platform's syntax (``:`` on Unix, ``;`` on Windows), in load order.
+    Default: the bridges of the configuration, then the engine's own search.
+
+``--ad-orender-osc=<yes|no>``
+    Turn on the engine's OSC control and monitoring, whatever the
+    configuration says (default: no, which follows the configuration).
+
+``--ad-orender-osc-port=<0-65535>``, ``--ad-orender-osc-rx-port=<0-65535>``
+    Port the engine sends monitoring data to, and port it listens on for
+    control (default: 0 for both, meaning the configuration's).
+
+``--ad-orender-osc-bind=<address>``, ``--ad-orender-osc-monitor-target=<host>``
+    Address the engine's OSC listener binds to, and host it sends monitoring
+    data to (default: the configuration's).
+
+``--ad-orender-channel-mode=<auto|host|spatial>``
+    How a track without audio objects (plain 5.1 or 7.1, for example) is
+    played at start. ``spatial`` renders its channels through the engine as
+    virtual sources; ``host`` decodes it without the engine, see
+    ``--ad-orender-host-decoder``. ``auto`` (default) keeps the engine's own
+    starting mode, which is ``spatial``.
+
+``--ad-orender-host-decoder=<lavc|spdif>``
+    In ``host`` mode, decode to PCM with FFmpeg (``lavc``, default) or pass
+    the compressed stream through to a receiver (``spdif``).
+
+``--ad=iamf-iec61937``
+    Do not decode an IAMF track: carry it as bursts of a private IEC 61937
+    data type on a PCM-shaped link, for an Omniphony renderer at the other
+    end. No other equipment understands these bursts, and volume and audio
+    filters do not apply. Like ``--ad=orender`` it is only present in builds
+    with ``-Dorender``, selected by name only and not listed by ``--ad=help``.
+
+``--ad-iamf-iec61937-channels=<1-64>``
+    Width of the carrier in channels (default: 8). The carrier runs at the
+    track's sample rate with 16-bit words, so its capacity is channels x rate
+    x 2 bytes per second; a stream with larger units needs a wider carrier.
+
+``--ad-iamf-iec61937-copy-interval=<0-60000>``
+    Interval in milliseconds at which the stream's descriptors are sent
+    again, for a receiver that joins late (default: 1000). 0 sends them only
+    in the bursts that follow a start or a seek.
+
 ``--audio-channels=<auto-safe|auto|layouts>``
     Control which audio channels are output (e.g. surround vs. stereo). There
     are the following possibilities:
