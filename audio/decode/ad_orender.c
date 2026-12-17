@@ -87,8 +87,10 @@ const struct m_sub_options ad_orender_conf = {
             {"auto", 0}, {"host", 1}, {"spatial", 2}, {"direct", 2}, {"virtual", 2})},
         /* Which native decoder to use in host mode: "lavc" decodes to PCM (mpv's
          * audio chain applies — the default), "spdif" passes the compressed
-         * bitstream through to an AV receiver. */
-        {"host-decoder", OPT_CHOICE(host_decoder_idx, {"lavc", 0}, {"spdif", 1})},
+         * bitstream through to an AV receiver (the core alone for DTS-HD, as
+         * --audio-spdif=dts does), "spdif-dts-hd" passes a DTS track whole. */
+        {"host-decoder", OPT_CHOICE(host_decoder_idx, {"lavc", 0}, {"spdif", 1},
+                                    {"spdif-dts-hd", 2})},
         {0}
     },
     .size = sizeof(struct ad_orender_params),
@@ -102,7 +104,7 @@ const struct m_sub_options ad_orender_conf = {
 /* An empty option string means "unset" → pass NULL to the FFI. */
 static const char *nz(const char *s) { return (s && s[0]) ? s : NULL; }
 
-enum { HOST_DEC_LAVC = 0, HOST_DEC_SPDIF = 1 };
+enum { HOST_DEC_LAVC = 0, HOST_DEC_SPDIF = 1, HOST_DEC_SPDIF_DTS_HD = 2 };
 enum { PATH_NONE = -1, PATH_HOST = 0, PATH_SPATIAL = 1 };
 
 /* Output scratch: frames per packet it starts sized for, and how many times a
@@ -178,7 +180,7 @@ struct priv {
     const uint8_t *iamf_config;
     size_t iamf_config_len;
     bool iamf_config_pending;
-    int host_decoder_idx;       // HOST_DEC_LAVC (PCM) or HOST_DEC_SPDIF (passthrough)
+    int host_decoder_idx;       // HOST_DEC_LAVC (PCM) or HOST_DEC_SPDIF* (passthrough)
     bool spdif_refused;         // the output refused a bitstream (ADCTRL_SET_SPDIF_ALLOWED)
     struct mp_decoder *native;  // lazily-created native child decoder for host mode
     int active_path;            // PATH_* of the last packet, for clean transitions
@@ -502,13 +504,20 @@ static bool ensure_native_child(struct mp_filter *da, struct priv *p)
     if (p->native)
         return true;
 
-    if (p->host_decoder_idx == HOST_DEC_SPDIF && p->spdif_refused) {
+    bool want_spdif = p->host_decoder_idx != HOST_DEC_LAVC;
+    if (want_spdif && p->spdif_refused) {
         MP_WARN(da, "the audio output refused the %s bitstream; using lavc\n",
                 p->codec->codec);
-    } else if (p->host_decoder_idx == HOST_DEC_SPDIF) {
+    } else if (want_spdif) {
         /* select_spdif_codec only enables passthrough for codecs listed in its
          * `pref`; pass this codec so the explicit choice takes effect. */
-        struct mp_decoder_list *sel = select_spdif_codec(p->codec->codec, p->codec->codec);
+        /* As with --audio-spdif, a DTS track goes out as its core unless
+         * DTS-HD is asked for by name: not every receiver or link takes the
+         * whole stream. */
+        bool dts_hd = p->host_decoder_idx == HOST_DEC_SPDIF_DTS_HD &&
+                      strcmp(p->codec->codec, "dts") == 0;
+        struct mp_decoder_list *sel =
+            select_spdif_codec(p->codec->codec, dts_hd ? "dts-hd" : p->codec->codec);
         bool ok = try_create_child(da, p, &ad_spdif, sel);
         talloc_free(sel);
         if (!ok)
@@ -542,7 +551,7 @@ static int control(struct mp_filter *da, enum dec_ctrl cmd, void *arg)
     if (cmd != ADCTRL_SET_SPDIF_ALLOWED)
         return CONTROL_UNKNOWN;
     p->spdif_refused = !*(bool *)arg;
-    if (p->spdif_refused && p->host_decoder_idx == HOST_DEC_SPDIF)
+    if (p->spdif_refused && p->host_decoder_idx != HOST_DEC_LAVC)
         MP_VERBOSE(da, "passthrough is off for this track: host mode will "
                        "decode to PCM\n");
     return CONTROL_OK;

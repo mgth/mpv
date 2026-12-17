@@ -2332,9 +2332,12 @@ Audio
     ``--ad-orender-host-decoder``. ``auto`` (default) keeps the engine's own
     starting mode, which is ``spatial``.
 
-``--ad-orender-host-decoder=<lavc|spdif>``
+``--ad-orender-host-decoder=<lavc|spdif|spdif-dts-hd>``
     In ``host`` mode, decode to PCM with FFmpeg (``lavc``, default) or pass
-    the compressed stream through to a receiver (``spdif``). If the audio
+    the compressed stream through to a receiver (``spdif``). As with
+    ``--audio-spdif``, ``spdif`` sends only the core of a DTS-HD track;
+    ``spdif-dts-hd`` sends a DTS track whole, for a receiver and a link that
+    take DTS-HD, and is the same as ``spdif`` for the other codecs. If the audio
     output does not take the compressed stream, it is decoded to PCM, as with
     ``--audio-spdif``.
 
