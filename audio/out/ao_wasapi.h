@@ -96,6 +96,7 @@ typedef struct wasapi_state {
     // format info
     WAVEFORMATEXTENSIBLE format;
     AUDCLNT_SHAREMODE share_mode; // AUDCLNT_SHAREMODE_EXCLUSIVE / SHARED
+    bool discrete_channels;  // the format is a positionless channel count
     UINT32 bufferFrameCount;      // number of frames in buffer
     struct ao_convert_fmt convert_format;
 

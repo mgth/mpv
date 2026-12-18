@@ -297,6 +297,57 @@ Available audio output drivers are:
         Append to the file, instead of overwriting it. Always use this with the
         ``no-waveheader`` option - with ``waveheader`` it's broken, because
         it will write a WAVE header every time the file is opened.
+    ``--ao-pcm-timed=<yes|no>``
+        Play at the nominal rate on the system clock instead of as fast as the
+        player allows (default: no). The output then behaves as an audio
+        device: mpv paces the audio, and video syncs to it, as it would with a
+        sound card. Use it to feed a renderer reading a pipe that adapts to
+        the writer's clock.
+    ``--ao-pcm-buffer=<seconds>``
+        With ``timed``, the length of the virtual device buffer (default:
+        0.04). mpv writes when a quarter of it has played, so a smaller buffer
+        means smaller, more regular writes.
+    ``--ao-pcm-latency=<seconds>``
+        With ``timed``, the time from writing a sample to hearing it, as the
+        reader on the other end of the pipe holds it (default: 0, meaning the
+        buffer alone). mpv uses it for A/V sync.
+
+``asio`` (Windows only)
+    Audio output to a Steinberg ASIO driver. It talks to the driver directly,
+    without the Windows mixer, and is meant for multichannel interfaces that
+    expose more outputs through ASIO than through WASAPI. Only available in
+    GPL builds configured with ``-Dasio-sdk``; such a build is GPLv3 or later
+    (see the ``Copyright`` file).
+
+    The driver is chosen with ``--audio-device=asio/<name>`` (see
+    ``--audio-device=help``) or ``--asio-device``; without either, the first
+    installed driver is used. The channel layout is limited to the driver's
+    outputs: audio with more channels is mixed down, or, if its channels have
+    no speaker positions (as with ``--ad=orender`` in its default by-index
+    mapping), the channels that do not fit are dropped.
+
+    The following global options are supported by this audio output:
+
+    ``--asio-device=<name>``
+        Name of the ASIO driver to load, as the driver registers it. Used when
+        ``--audio-device`` does not name one.
+
+    ``--asio-buffer-size=<0-65536>``
+        Buffer size in frames (default: 0, the driver's preferred size). The
+        value is brought to the nearest size the driver allows.
+
+    ``--asio-sample-rate=<0-384000>``
+        Sample rate to set on the driver (default: 0, the rate of the audio).
+        If the driver refuses it, mpv tries the common rates and resamples.
+
+    ``--asio-sample-type=<auto|int16|int24|int32|float32>``
+        Sample type to require from the driver (default: auto, whatever the
+        driver's channels use). Opening fails if the driver's channels use
+        another type.
+
+    ``--asio-channel-offset=<0-255>``
+        First physical output to use (default: 0). For example 2 leaves the
+        first stereo pair alone and plays on outputs 3 and up.
 
 ``sndio``
     Audio output to the OpenBSD sndio sound system
