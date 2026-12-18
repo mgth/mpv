@@ -2323,7 +2323,9 @@ Audio
 
 ``--ad-orender-osc-bind=<address>``, ``--ad-orender-osc-monitor-target=<host>``
     Address the engine's OSC listener binds to, and host it sends monitoring
-    data to (default: the configuration's).
+    data to (default: the configuration's). From engine 0.8.0 the listener
+    only takes a loopback address or ``0.0.0.0`` (every interface); any other
+    address listens on loopback, with a warning in the log.
 
 ``--ad-orender-channel-mode=<auto|host|spatial>``
     How a track without audio objects (plain 5.1 or 7.1, for example) is
