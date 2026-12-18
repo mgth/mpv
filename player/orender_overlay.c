@@ -312,10 +312,22 @@ static MP_THREAD_VOID overlay_thread(void *p)
     double next_redraw = mp_time_sec();
     bool terminate = false;
     while (!terminate) {
-        double timeout = ctx->enabled
-                             ? MPMAX(0, next_redraw - mp_time_sec())
-                             : 1e9;
+        /* Read the clock once. MPMAX evaluates its arguments twice: a second
+         * read that lands past next_redraw gives a tiny negative timeout, and
+         * mpv_wait_event takes any negative timeout as "wait forever". The
+         * redraw timer then stops until some event (a resize) wakes the
+         * thread, which froze the overlay on Windows. */
+        double timeout = 1e9;
+        if (ctx->enabled) {
+            double wait = next_redraw - mp_time_sec();
+            timeout = wait > 0 ? wait : 0;
+        }
         mpv_event *ev = mpv_wait_event(ctx->client, timeout);
+        /* Windows timed waits can return up to a millisecond before the
+         * deadline. Count an expired wait as due, rather than spinning on
+         * sub-millisecond timeouts (truncated to 0 ms) until the clock
+         * catches up. */
+        bool timer_expired = ev->event_id == MPV_EVENT_NONE;
         switch (ev->event_id) {
         case MPV_EVENT_SHUTDOWN:
             terminate = true;
@@ -332,7 +344,7 @@ static MP_THREAD_VOID overlay_thread(void *p)
         default:
             break;
         }
-        if (ctx->enabled && mp_time_sec() >= next_redraw) {
+        if (ctx->enabled && (timer_expired || mp_time_sec() >= next_redraw)) {
             redraw(ctx);
             next_redraw = mp_time_sec() + REDRAW_PERIOD;
         }
