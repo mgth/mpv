@@ -68,6 +68,7 @@ elements_matroska = (
             "BlockGroup*, a0, sub", (
                 "Block, a1, binary",
                 "BlockDuration, 9b, uint",
+                "CodecState, a4, binary",
                 "ReferenceBlock*, fb, sint",
                 "DiscardPadding,  75A2, sint",
                 "BlockAdditions, 75A1, sub", (

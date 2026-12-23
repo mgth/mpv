@@ -109,6 +109,17 @@ enum { PATH_NONE = -1, PATH_HOST = 0, PATH_SPATIAL = 1 };
  * short one is grown and the packet retried before it is dropped. */
 enum { SCRATCH_FRAMES = 4096, SCRATCH_RETRIES = 4 };
 
+/* The same number of retries for OPY, whose units may hold
+ * 960000 samples, and two of them may come at once. */
+enum { SCRATCH_RETRIES_LONG = 9 };
+
+/* Samples handed on at once out of a long unit. */
+enum { SLICE_FRAMES = 4096 };
+
+/* The least a timestamp may be off without meaning a gap: several roundings to
+ * 1 ms in a row (the Matroska binding of OPY). */
+#define LONG_UNIT_TOLERANCE 0.002
+
 /* The least time between two reports of packets the engine failed on. */
 #define ENGINE_ERROR_INTERVAL_NS MP_TIME_S_TO_NS(1)
 
@@ -177,15 +188,28 @@ struct priv {
     bool source_spatial;        // container/bridge identified object content
     bool source_classified;     // first decoded presentation has been inspected
     bool force_host;            // engine unusable (no layout / create failed): always native
-    /* IAMF: the engine's bridge needs the IA sequence's descriptor OBUs
-     * before any temporal unit, and Matroska/ISO-BMFF carry them out of band
-     * (CodecPrivate / iacb), so they are fed in ahead of the first packet and
-     * again after every engine reset. IAMF has no native decoder in mpv: it
-     * never goes to host mode. */
-    bool iamf;
-    const uint8_t *iamf_config;
-    size_t iamf_config_len;
-    bool iamf_config_pending;
+    /* IAMF and OPY: the engine's bridge needs the start of the
+     * stream (the IA sequence's descriptor OBUs; the header and the programme)
+     * before any unit, and the containers carry it out of band (CodecPrivate /
+     * iacb), so it is fed in ahead of the first packet and again after every
+     * engine reset. Neither has a native decoder in mpv: they never go to
+     * host mode. */
+    bool engine_only;
+    const uint8_t *header;
+    size_t header_len;
+    bool header_pending;
+    /* OPY: a packet is a unit, which states its own number of
+     * samples and lasts a second as a rule. So the time of a unit is where the
+     * one before it ends, unless the container's timestamp is further from
+     * that than its rounding explains: a gap, played as silence. And what a
+     * packet gives goes on in slices, so that a change of speed or of the
+     * filters is heard after a slice and not after a unit. */
+    bool long_units;
+    double pts_tolerance;       // seconds
+    double units_end;           // where the last unit ends (MP_NOPTS_VALUE: none yet)
+    struct mp_aframe *held;     // the frame being handed on
+    int held_pos;               // samples of it already handed on
+    int64_t silence;            // samples of silence to play before it
     int host_decoder_idx;       // HOST_DEC_LAVC (PCM) or HOST_DEC_SPDIF (passthrough)
     struct mp_decoder *native;  // lazily-created native child decoder for host mode
     int active_path;            // PATH_* of the last packet, for clean transitions
@@ -320,6 +344,8 @@ static const char *profile_base(const char *codec, bool has_objects)
 {
     if (strcmp(codec, "iamf") == 0)
         return "IAMF";
+    if (strcmp(codec, "opy") == 0)
+        return "OPY";
     if (strcmp(codec, "truehd") == 0)
         return has_objects ? "Dolby TrueHD + Dolby Atmos" : "Dolby TrueHD";
     if (strcmp(codec, "eac3") == 0)
@@ -649,15 +675,15 @@ static int engine_call(struct priv *p, struct demux_packet *mpkt, int64_t pts_us
                        uint32_t *n_ch, int64_t *out_pts_us)
 {
     if (mpkt) {
-        if (p->iamf_config_pending) {
-            /* Descriptors only: they configure the decoder and produce no
-             * audio, so whatever this call reports is overwritten below. */
-            int ret = p->dl->process(p->renderer, p->iamf_config,
-                                     p->iamf_config_len, INT64_MIN, samples,
+        if (p->header_pending) {
+            /* It configures the decoder and produces no audio, so whatever
+             * this call reports is overwritten below. */
+            int ret = p->dl->process(p->renderer, p->header,
+                                     p->header_len, INT64_MIN, samples,
                                      capacity, n_frames, n_ch, out_pts_us);
             if (ret < 0)
                 return ret;
-            p->iamf_config_pending = false;
+            p->header_pending = false;
         }
         return p->dl->process(p->renderer, mpkt->buffer, mpkt->len, pts_us,
                               samples, capacity, n_frames, n_ch, out_pts_us);
@@ -684,6 +710,86 @@ static void probed_host(struct mp_filter *da, struct priv *p)
     p->dl->overlay_set_rendering(0);
     p->dl->overlay_clear();
     process_host(da, p);
+}
+
+/* OPY: where a unit of `n_frames` samples plays, given its
+ * timestamp in the container. *skip: samples of it that overlap the unit before,
+ * which is already handed on, so that the rest stays in step with the picture. */
+static double place_unit(struct mp_filter *da, struct priv *p, double pts,
+                         uintptr_t n_frames, uintptr_t *skip)
+{
+    *skip = 0;
+    p->silence = 0;
+    if (pts == MP_NOPTS_VALUE)
+        pts = p->units_end;
+    if (pts == MP_NOPTS_VALUE || p->sample_rate <= 0)
+        return pts;
+    double length = n_frames / (double)p->sample_rate;
+    if (p->units_end != MP_NOPTS_VALUE) {
+        double gap = pts - p->units_end;
+        /* The engine carries timestamps in whole microseconds. */
+        if (fabs(gap) <= p->pts_tolerance + 1e-6) {
+            pts = p->units_end;
+        } else if (gap > 0) {
+            p->silence = llrint(gap * p->sample_rate);
+            MP_VERBOSE(da, "gap of %f s at %f: silence\n", gap, p->units_end);
+        } else if (-gap < length) {
+            *skip = MPMIN((uintptr_t)llrint(-gap * p->sample_rate), n_frames);
+            MP_VERBOSE(da, "overlap of %f s at %f\n", -gap, pts);
+        } else {
+            MP_WARN(da, "timestamps go back from %f to %f\n", p->units_end, pts);
+        }
+    }
+    p->units_end = pts + length;
+    return pts;
+}
+
+/* Hand on the next slice of what is held: the silence before it, then it. */
+static void write_held(struct mp_filter *da, struct priv *p)
+{
+    if (!mp_pin_in_needs_data(da->ppins[1]))
+        return;
+
+    int left = mp_aframe_get_size(p->held) - p->held_pos;
+    int n = p->silence > 0 ? MPMIN(p->silence, SLICE_FRAMES)
+                           : MPMIN(left, SLICE_FRAMES);
+    double rate = mp_aframe_get_effective_rate(p->held);
+    double pts = mp_aframe_get_pts(p->held);
+
+    struct mp_aframe *slice = mp_aframe_create();
+    mp_aframe_config_copy(slice, p->held);
+    bool ok = mp_aframe_alloc_data(slice, n);
+    if (ok) {
+        ok = p->silence > 0
+             ? mp_aframe_set_silence(slice, 0, n)
+             : mp_aframe_copy_samples(slice, 0, p->held, p->held_pos, n);
+    }
+    if (!ok) {
+        MP_ERR(da, "failed to make an output frame of %d samples\n", n);
+        talloc_free(slice);
+        TA_FREEP(&p->held);
+        mp_filter_internal_mark_failed(da);
+        return;
+    }
+    if (pts != MP_NOPTS_VALUE)
+        mp_aframe_set_pts(slice, pts + (p->held_pos - (double)p->silence) / rate);
+
+    if (p->silence > 0) {
+        p->silence -= n;
+    } else {
+        p->held_pos += n;
+        if (n == left)
+            TA_FREEP(&p->held);
+    }
+    mp_pin_in_write(da->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, slice));
+}
+
+/* Nothing handed on so far says where the next unit plays. */
+static void forget_units(struct priv *p)
+{
+    TA_FREEP(&p->held);
+    p->silence = 0;
+    p->units_end = MP_NOPTS_VALUE;
 }
 
 /* Spatial mode: decode + VBAP-render through the engine. */
@@ -768,7 +874,8 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
      * Both stay raised, so this costs a retry the first time, not every packet.
      * Older engines would decode the packet again and advance the bridge
      * twice, so for them the packet is dropped, as before. */
-    for (int attempt = 0; ret > 0 && attempt < SCRATCH_RETRIES; attempt++) {
+    int retries = p->long_units ? SCRATCH_RETRIES_LONG : SCRATCH_RETRIES;
+    for (int attempt = 0; ret > 0 && attempt < retries; attempt++) {
         uint32_t now_ch = p->dl->channel_count(p->renderer);
         if (p->dl->abi_minor < 10) {
             if (now_ch > 0 && now_ch <= MP_NUM_CHANNELS && (int)now_ch > p->scratch_ch_hwm)
@@ -963,6 +1070,10 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
                    p->sample_rate > 0 ? latency * 1000.0 / p->sample_rate : 0.0);
         p->last_latency = latency;
     }
+    uintptr_t skip = 0;     // samples not to be played, at the start
+    if (p->long_units)
+        pts = place_unit(da, p, pts, n_frames, &skip);
+
     /* Mapped before the shift below: the engine marks a block where it
      * decoded it, and the listener reaches that block when the content it
      * decoded there plays, which is this pts. */
@@ -1000,6 +1111,14 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
     }
     memcpy(data[0], samples, n_frames * (size_t)n_ch * sizeof(float));
 
+    if (p->long_units) {
+        p->held = out;
+        p->held_pos = skip;
+        out = NULL;
+        if (skip == n_frames)
+            TA_FREEP(&p->held);
+    }
+
 done:
     talloc_free(samples);
     talloc_free(mpkt);
@@ -1009,7 +1128,9 @@ done:
         probed_host(da, p);
         return;
     }
-    if (out) {
+    if (p->held) {
+        write_held(da, p);
+    } else if (out) {
         mp_pin_in_write(da->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, out));
     } else if (failed) {
         mp_filter_internal_mark_failed(da);
@@ -1029,6 +1150,11 @@ done:
 static void ad_orender_process(struct mp_filter *da)
 {
     struct priv *p = da->priv;
+
+    if (p->held) {
+        write_held(da, p);
+        return;
+    }
 
     /* The live channel mode only selects what to do with channel-based sources.
      * Object content identified by the container or bridge always stays on the
@@ -1053,7 +1179,7 @@ static void ad_orender_process(struct mp_filter *da)
         if (path == PATH_SPATIAL) {
             if (p->renderer)
                 p->dl->reset(p->renderer);
-            p->iamf_config_pending = p->iamf;
+            p->header_pending = p->engine_only;
             heard_map_clear(p);
             p->checked_spatial = false;
             p->dl->overlay_set_rendering(1);  // show the spatial overlay again
@@ -1087,8 +1213,9 @@ static void ad_orender_reset(struct mp_filter *da)
     struct priv *p = da->priv;
     if (p->renderer)
         p->dl->reset(p->renderer);
-    p->iamf_config_pending = p->iamf;
+    p->header_pending = p->engine_only;
     heard_map_clear(p);
+    forget_units(p);
     if (p->native && p->native->f)
         mp_filter_reset(p->native->f);
     clear_probe_packets(p);
@@ -1103,6 +1230,7 @@ static void ad_orender_destroy(struct mp_filter *da)
 {
     struct priv *p = da->priv;
     clear_probe_packets(p);
+    forget_units(p);
     if (p->engine_errors)
         report_engine_errors(da, p, true);
     /* The native child is a talloc child of `da` and is freed with it; the
@@ -1130,13 +1258,13 @@ static struct mp_decoder *create(struct mp_filter *parent,
     if (!codec->codec ||
         (strcmp(codec->codec, "truehd") != 0 && strcmp(codec->codec, "eac3") != 0 &&
          strcmp(codec->codec, "ac3") != 0 && strcmp(codec->codec, "dts") != 0 &&
-         strcmp(codec->codec, "iamf") != 0))
+         strcmp(codec->codec, "iamf") != 0 && strcmp(codec->codec, "opy") != 0))
         return NULL;
 
     /* IAMF extradata is the IAConfigurationBox payload: version 1, a leb128
      * size, then the descriptor OBUs the bridge reads. */
-    const uint8_t *iamf_config = NULL;
-    size_t iamf_config_len = 0;
+    const uint8_t *header = NULL;
+    size_t header_len = 0;
     if (strcmp(codec->codec, "iamf") == 0) {
         const uint8_t *x = codec->extradata;
         int x_len = codec->extradata_size;
@@ -1154,8 +1282,20 @@ static struct mp_decoder *create(struct mp_filter *parent,
                                 "version 1)\n");
             return NULL;
         }
-        iamf_config = x + at;
-        iamf_config_len = size;
+        header = x + at;
+        header_len = size;
+    }
+
+    /* The bridge reads this one as it is. */
+    bool long_units = strcmp(codec->codec, "opy") == 0;
+    if (long_units) {
+        header = codec->extradata;
+        header_len = codec->extradata_size;
+        if (!header || !header_len) {
+            mp_err(parent->log, "OPY track without a header "
+                                "(CodecPrivate)\n");
+            return NULL;
+        }
     }
 
     struct mp_filter *da = mp_filter_create(parent, &ad_orender_filter);
@@ -1173,10 +1313,17 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->sample_rate = codec->samplerate;
     p->active_path = PATH_NONE;
     p->source_spatial = codec_is_spatial_hint(codec);
-    p->iamf = iamf_config != NULL;
-    p->iamf_config = iamf_config;
-    p->iamf_config_len = iamf_config_len;
-    p->iamf_config_pending = p->iamf;
+    p->engine_only = header != NULL;
+    p->header = header;
+    p->header_len = header_len;
+    p->header_pending = p->engine_only;
+    p->long_units = long_units;
+    p->units_end = MP_NOPTS_VALUE;
+    p->pts_tolerance = LONG_UNIT_TOLERANCE;
+    if (long_units && codec->native_tb_den > 0) {
+        double tick = codec->native_tb_num / (double)codec->native_tb_den;
+        p->pts_tolerance = MPMAX(p->pts_tolerance, tick);
+    }
     /* The hint is provisional: routing follows the *decoded* fact (the
      * engine's has_objects is live), so classification only happens once the
      * bridge has produced frames. A container-profiled DTS:X track whose
@@ -1185,10 +1332,10 @@ static struct mp_decoder *create(struct mp_filter *parent,
      * the hint here left the embedded engine passing through silence
      * forever (channel-object contract, phase 5). */
     p->source_classified = false;
-    if (p->iamf) {
-        /* Nothing to classify and nothing to fall back to: IAMF always
-         * renders through the engine (the bridge renders every mix to a bed
-         * the engine then places), whatever the live channel mode says. */
+    if (p->engine_only) {
+        /* Nothing to classify and nothing to fall back to: these always
+         * render through the engine (the bridge renders every IAMF mix to a
+         * bed the engine then places), whatever the live channel mode says. */
         p->source_spatial = true;
         p->source_classified = true;
     }
@@ -1273,8 +1420,10 @@ static struct mp_decoder *create(struct mp_filter *parent,
     /* Let the engine hold packets back while an option of the user's needs to
      * know what comes next (object_curves), on the same grounds; never on a
      * live source, where half a second is not there to be read (an engine
-     * older than ABI minor 13 answers -1 for the unknown key). */
-    if (p->renderer && p->dl->have_output_packet_pts) {
+     * older than ABI minor 13 answers -1 for the unknown key). Not for OPY
+     * either: its units are put at their time by what each call gives back, so
+     * none may come back later, or two at once. */
+    if (p->renderer && p->dl->have_output_packet_pts && !p->long_units) {
         bool offered = p->dl->set_option(p->renderer, "look_ahead",
                                          codec->live ? "off" : "live") == 0;
         p->look_ahead_live = offered && !codec->live;
@@ -1318,8 +1467,10 @@ static struct mp_decoder *create(struct mp_filter *parent,
         p->orender_desc = "AC-3";
     else if (strcmp(codec->codec, "dts") == 0)
         p->orender_desc = "DTS";
-    else if (p->iamf)
+    else if (strcmp(codec->codec, "iamf") == 0)
         p->orender_desc = "IAMF";
+    else if (strcmp(codec->codec, "opy") == 0)
+        p->orender_desc = "OPY";
     else
         p->orender_desc = "TrueHD";
     codec->codec_desc = p->orender_desc;
@@ -1343,6 +1494,8 @@ static void add_decoders(struct mp_decoder_list *list)
     mp_add_decoder(list, "dts", "orender",
                    "Spatial audio via liborender (VBAP object rendering)");
     mp_add_decoder(list, "iamf", "orender",
+                   "Spatial audio via liborender (VBAP object rendering)");
+    mp_add_decoder(list, "opy", "orender",
                    "Spatial audio via liborender (VBAP object rendering)");
 }
 

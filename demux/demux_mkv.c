@@ -127,6 +127,14 @@ typedef struct mkv_track {
     double default_duration;
     double codec_delay;
     double seek_preroll;   // SeekPreRoll, seconds (0 when absent)
+    bool scaled_timestamps; // TrackTimestampScale other than 1
+
+    // Audio whose blocks last long (a second is usual) and carry their own
+    // exact length: a seek must return the block that began before its target
+    // (see block_reaches_target()).
+    bool long_blocks;
+    // The blocks can not be decoded from some point on: drop them all.
+    bool unusable;
 
     int default_track;
     int forced_track;
@@ -173,6 +181,7 @@ typedef struct mkv_index {
 struct block_info {
     uint64_t duration, discardpadding;
     bool simple, keyframe, duration_known;
+    bool codec_state;   // the block group has a CodecState
     int64_t timecode;
     mkv_track_t *track;
     // Actual packet data.
@@ -198,6 +207,7 @@ typedef struct mkv_demuxer {
 
     uint64_t cluster_start;
     uint64_t cluster_end;
+    uint64_t first_cluster;     // position of the first one (0: unknown)
 
     mkv_index_t *indexes;
     size_t num_indexes;
@@ -213,6 +223,7 @@ typedef struct mkv_demuxer {
     int num_headers;
 
     int64_t skip_to_timecode;
+    int64_t long_blocks_from;   // the same for tracks with long_blocks
     int v_skip_to_keyframe, a_skip_to_keyframe;
     int a_skip_preroll;
     int subtitle_preroll;
@@ -983,6 +994,8 @@ static void parse_trackentry(struct demuxer *demuxer,
         track->codec_delay = entry->codec_delay / 1e9;
     if (entry->n_seek_pre_roll)
         track->seek_preroll = entry->seek_pre_roll / 1e9;
+    if (entry->n_track_timecode_scale)
+        track->scaled_timestamps = entry->track_timecode_scale != 1.0;
 
     if (entry->n_block_addition_mapping) {
         parse_block_addition_mapping(demuxer, track,
@@ -1890,6 +1903,11 @@ static const char *const mkv_audio_tags[][2] = {
     // IAConfigurationBox payload, each Block one temporal unit. No lavc
     // decoder: only --ad=orender plays it.
     { "A_IAMF",                 "iamf" },
+    // OPY, version 1 of its bitstream (provisional ID).
+    // CodecPrivate is the start of the stream up to its first unit, each
+    // Block one whole unit. The demuxer looks into neither: all it needs is in
+    // the container. No lavc decoder: only --ad=orender plays it.
+    { "A_OPY1",                 "opy" },
     { NULL },
 };
 
@@ -2128,6 +2146,32 @@ static int demux_mkv_open_audio(demuxer_t *demuxer, mkv_track_t *track)
             goto error;
         // ATRAC1 uses a constant frame size.
         sh_a->block_align = sh_a->channels.num * 212;
+    } else if (!strcmp(codec, "opy")) {
+        if (track->scaled_timestamps) {
+            MP_ERR(demuxer, "Track %u: TrackTimestampScale is not supported "
+                   "with '%s'.\n", track->tnum, track->codec_id);
+            sh_a->codec = NULL;
+            goto error;
+        }
+        bstr header = demux_mkv_decode(demuxer->log, track,
+                                       (bstr){extradata, extradata_len}, 2);
+        if (!header.len) {
+            sh_a->codec = NULL;
+            goto error;
+        }
+        if (header.start != extradata)
+            extradata = talloc_memdup(sh_a, header.start, header.len);
+        extradata_len = header.len;
+        // The elements of a stream are not loudspeaker channels: Channels is a
+        // constant that says nothing, so state none.
+        sh_a->channels = (struct mp_chmap){0};
+        // Every sample of a unit is played, and none is needed before it.
+        track->codec_delay = 0;
+        track->long_blocks = true;
+        // The decoder tells rounded timestamps from real gaps with this.
+        mkv_demuxer_t *mkv_d = demuxer->priv;
+        sh_a->native_tb_num = MPCLAMP(mkv_d->tc_scale, 1, INT_MAX);
+        sh_a->native_tb_den = 1000000000;
     }
 
     // Some files have broken default DefaultDuration set, which will lead to
@@ -2461,7 +2505,7 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
         }
         if (id == MATROSKA_ID_CLUSTER) {
             MP_DBG(demuxer, "|+ found cluster\n");
-            mkv_d->cluster_start = start_pos;
+            mkv_d->cluster_start = mkv_d->first_cluster = start_pos;
             break;
         }
         int res = read_header_element(demuxer, id, start_pos);
@@ -3022,6 +3066,28 @@ exit:
     return res;
 }
 
+// How long a block of a long_blocks track may last, in nanoseconds. Without any
+// statement in the file, a second, the usual length: assuming too much only
+// costs the decoding of a block that is then cut off. No block lasts ten minutes,
+// whatever a broken file says.
+static int64_t long_block_span(mkv_track_t *track)
+{
+    double span = track->default_duration > 0 ? track->default_duration : 1.0;
+    return llrint(MPMIN(span, 600.0) * 1e9);
+}
+
+// Whether a block that starts before the target of a seek lasts beyond it. With
+// long blocks, starting at the first one after the target would leave up to
+// their whole length without sound.
+static bool block_reaches_target(mkv_demuxer_t *mkv_d, struct block_info *block)
+{
+    int64_t span = block->duration_known
+                   ? (int64_t)MPMIN(block->duration, INT64_MAX / 2)
+                   : long_block_span(block->track);
+    return block->track->long_blocks &&
+           block->timecode > mkv_d->long_blocks_from - span;
+}
+
 static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
 {
     mkv_demuxer_t *mkv_d = (mkv_demuxer_t *) demuxer->priv;
@@ -3036,6 +3102,15 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
     if (!demux_stream_is_selected(stream))
         return 0;
 
+    if (track->long_blocks && block_info->codec_state && !track->unusable) {
+        // The blocks from here on need the new state, wherever a seek goes.
+        MP_ERR(demuxer, "Track %u: CodecState is not supported with '%s'; "
+               "the track stops here.\n", track->tnum, track->codec_id);
+        track->unusable = true;
+    }
+    if (track->unusable)
+        return 0;
+
     current_pts = tc / 1e9 - track->codec_delay;
 
     if (track->require_keyframes && !keyframe) {
@@ -3048,6 +3123,8 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
     }
 
     if (track->type == MATROSKA_TRACK_AUDIO) {
+        if (!use_this_block)
+            use_this_block = block_reaches_target(mkv_d, block_info);
         if (mkv_d->a_skip_to_keyframe)
             use_this_block &= keyframe;
     } else if (track->type == MATROSKA_TRACK_SUBTITLE) {
@@ -3120,8 +3197,10 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
                 // so applying it here would trim the end twice. CodecDelay
                 // is still subtracted from the timestamps above: it only
                 // places the first kept sample at 0, as for Opus.
+                // OPY units have no sample too many.
                 double padding = block_info->discardpadding / 1e9 * srate;
-                if (strcmp(stream->codec->codec, "iamf") == 0)
+                if (strcmp(stream->codec->codec, "iamf") == 0 ||
+                    track->long_blocks)
                     padding = 0;
                 demux_packet_set_padding(dp, 0, padding);
                 mkv_d->a_skip_preroll = 0;
@@ -3180,6 +3259,12 @@ static int read_block_group(demuxer_t *demuxer, int64_t end,
 
         case MATROSKA_ID_BLOCK:
             if (read_block(demuxer, end, block) < 0)
+                goto error;
+            break;
+
+        case MATROSKA_ID_CODECSTATE:
+            block->codec_state = true;
+            if (ebml_read_skip(demuxer->log, end, s) != 0)
                 goto error;
             break;
 
@@ -3414,6 +3499,40 @@ static int create_index_until(struct demuxer *demuxer, int64_t timecode)
     return 0;
 }
 
+// Reading will begin at the cluster at seek_pos, for a picture that starts at
+// `start` (nanoseconds). If the long audio block that plays there may be in an
+// earlier cluster, return the position of one that comes before it.
+static uint64_t seek_pos_for_long_blocks(struct demuxer *demuxer,
+                                         int64_t start, uint64_t seek_pos)
+{
+    struct mkv_demuxer *mkv_d = demuxer->priv;
+
+    int64_t span = 0;
+    for (int n = 0; n < mkv_d->num_tracks; n++) {
+        mkv_track_t *track = mkv_d->tracks[n];
+        if (track->long_blocks && demux_stream_is_selected(track->stream))
+            span = MPMAX(span, long_block_span(track));
+    }
+    if (!span)
+        return seek_pos;
+
+    // The cues name clusters. The last one that starts before any block of
+    // interest does; failing that, the first cluster of the file.
+    // (5 ms more, for what demux_mkv_seek() adds to the target.)
+    int64_t latest = start - span - INT64_C(5000000);
+    int64_t best_tc = INT64_MIN;
+    uint64_t best = mkv_d->first_cluster;
+    for (size_t i = 0; i < mkv_d->num_indexes; i++) {
+        struct mkv_index *cur = &mkv_d->indexes[i];
+        int64_t tc = cur->timecode * mkv_d->tc_scale;
+        if (tc <= latest && tc > best_tc) {
+            best_tc = tc;
+            best = cur->filepos;
+        }
+    }
+    return best ? MPMIN(best, seek_pos) : seek_pos;
+}
+
 static struct mkv_index *seek_with_cues(struct demuxer *demuxer, int seek_id,
                                         int64_t target_timecode, int flags)
 {
@@ -3481,6 +3600,8 @@ static struct mkv_index *seek_with_cues(struct demuxer *demuxer, int seek_id,
             if (prev_target)
                 seek_pos = prev_target;
         }
+        int64_t start = MPMIN(index->timecode * mkv_d->tc_scale, target_timecode);
+        seek_pos = seek_pos_for_long_blocks(demuxer, start, seek_pos);
 
         mkv_d->cluster_end = 0;
         stream_seek(demuxer->stream, seek_pos);
@@ -3513,6 +3634,8 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
         flags |= SEEK_HR;
     if (!st_active[STREAM_SUB])
         flags &= ~SEEK_HR;
+
+    double exact_pts = seek_pts;
 
     // Adjust the target a little bit to catch cases where the target position
     // specifies a keyframe with high, but not perfect, precision.
@@ -3574,6 +3697,13 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
             }
         }
     }
+
+    // The adjustment above must not lose the end of the block that lasts until
+    // just after the target.
+    mkv_d->long_blocks_from = mkv_d->skip_to_timecode;
+    if (!(flags & SEEK_FACTOR))
+        mkv_d->long_blocks_from = MPMIN(mkv_d->long_blocks_from,
+                                        llrint(MPCLAMP(exact_pts, 0, 1e9) * 1e9));
 
     mkv_d->v_skip_to_keyframe = st_active[STREAM_VIDEO];
     mkv_d->a_skip_to_keyframe = st_active[STREAM_AUDIO];
