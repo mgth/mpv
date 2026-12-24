@@ -17,6 +17,7 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <strings.h>
 
 #include "common/common.h"
 #include "common/msg.h"
@@ -24,6 +25,7 @@
 #include "demux.h"
 #include "timeline.h"
 #include "stheader.h"
+#include "misc/language.h"
 #include "stream/stream.h"
 
 struct segment {
@@ -104,6 +106,29 @@ static bool target_stream_used(struct segment *seg, struct virtual_stream *vs)
     return false;
 }
 
+static bool same_id(struct sh_stream *a, struct sh_stream *b)
+{
+    return a->type == b->type && a->demuxer_id >= 0 &&
+           a->demuxer_id == b->demuxer_id;
+}
+
+static bool same_lang(struct sh_stream *a, struct sh_stream *b)
+{
+    return a->lang && b->lang && strcasecmp(a->lang, b->lang) == 0;
+}
+
+// Whether both state a language, and not the same one, regions left aside. This
+// only counts for the languages of one Matroska track, which are there to be told
+// apart: for other streams, playing something is better than playing nothing.
+static bool other_lang(struct sh_stream *a, struct sh_stream *b)
+{
+    if (a->codec->presentation <= 0 && b->codec->presentation <= 0)
+        return false;
+    return a->lang && b->lang &&
+           !mp_match_lang((char *[]){a->lang, NULL}, b->lang) &&
+           !mp_match_lang((char *[]){b->lang, NULL}, a->lang);
+}
+
 // Create mapping from segment streams to virtual timeline streams.
 static void associate_streams(struct demuxer *demuxer,
                               struct virtual_source *src,
@@ -113,34 +138,50 @@ static void associate_streams(struct demuxer *demuxer,
         return;
 
     int num_streams = demux_get_num_stream(seg->d);
+    for (int n = 0; n < num_streams; n++)
+        MP_TARRAY_APPEND(seg, seg->stream_map, seg->num_stream_map, NULL);
+
+    // The stream must always have the same media type. Also, a stream can't be
+    // assigned multiple times.
+    // Matching by demuxer ID is supposedly useful and preferable for ordered
+    // chapters, so it comes first, for all streams. Several streams may have the
+    // same ID, if one Matroska track holds several languages. Such a stream takes
+    // the one with its language first, and never one with another language.
+    // By default pick the first matching stream that is left.
+    enum { ID_AND_LANG, ID, LANG, TYPE, NUM_PASSES };
+    for (int pass = 0; pass < NUM_PASSES; pass++) {
+        for (int n = 0; n < num_streams; n++) {
+            struct sh_stream *sh = demux_get_stream(seg->d, n);
+            struct virtual_stream *other = NULL;
+
+            for (int i = 0; i < src->num_streams && !seg->stream_map[n]; i++) {
+                struct virtual_stream *vs = src->streams[i];
+                if (other || sh->type != vs->sh->type ||
+                    target_stream_used(seg, vs))
+                    continue;
+                if (pass <= ID && !same_id(sh, vs->sh))
+                    continue;
+                if ((pass == ID_AND_LANG || pass == LANG) &&
+                    !same_lang(sh, vs->sh))
+                    continue;
+                if (pass == LANG && sh->codec->presentation <= 0 &&
+                    vs->sh->codec->presentation <= 0)
+                    continue;
+                if (other_lang(sh, vs->sh))
+                    continue;
+                other = vs;
+            }
+
+            if (other)
+                seg->stream_map[n] = other;
+        }
+    }
+
     for (int n = 0; n < num_streams; n++) {
-        struct sh_stream *sh = demux_get_stream(seg->d, n);
-        struct virtual_stream *other = NULL;
-
-        for (int i = 0; i < src->num_streams; i++) {
-            struct virtual_stream *vs = src->streams[i];
-
-            // The stream must always have the same media type. Also, a stream
-            // can't be assigned multiple times.
-            if (sh->type != vs->sh->type || target_stream_used(seg, vs))
-                continue;
-
-            // By default pick the first matching stream.
-            if (!other)
-                other = vs;
-
-            // Matching by demuxer ID is supposedly useful and preferable for
-            // ordered chapters.
-            if (sh->demuxer_id >= 0 && sh->demuxer_id == vs->sh->demuxer_id)
-                other = vs;
+        if (!seg->stream_map[n]) {
+            MP_WARN(demuxer, "Source stream %d (%s) unused and hidden.\n", n,
+                    stream_type_name(demux_get_stream(seg->d, n)->type));
         }
-
-        if (!other) {
-            MP_WARN(demuxer, "Source stream %d (%s) unused and hidden.\n",
-                    n, stream_type_name(sh->type));
-        }
-
-        MP_TARRAY_APPEND(seg, seg->stream_map, seg->num_stream_map, other);
     }
 }
 
