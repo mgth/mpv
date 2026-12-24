@@ -742,6 +742,8 @@ static void ao_process(struct mp_filter *f)
                 if (!ao_c->out_eof) {
                     ao_c->out_eof = true;
                     mp_pin_in_write(ao_c->queue_filter->pins[0], MP_EOF_FRAME);
+                    // The playloop acts on out_eof, and may be asleep.
+                    mp_wakeup_core(mpctx);
                 }
                 return;
             }
