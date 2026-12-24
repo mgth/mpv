@@ -116,6 +116,9 @@ enum { SCRATCH_RETRIES_LONG = 9 };
 /* Samples handed on at once out of a long unit. */
 enum { SLICE_FRAMES = 4096 };
 
+/* What a packet without any bytes points to. */
+static const uint8_t no_data[1];
+
 /* The least a timestamp may be off without meaning a gap: several roundings to
  * 1 ms in a row (the Matroska binding of OPY). */
 #define LONG_UNIT_TOLERANCE 0.002
@@ -201,20 +204,27 @@ struct priv {
     size_t header_len;
     bool header_pending;
     /* OPY: a packet is a unit, which states its own number of
-     * samples and lasts a second as a rule. So the time of a unit is where the
-     * one before it ends, unless the container's timestamp is further from
-     * that than its rounding explains: a gap, played as silence, or an overlap,
-     * where the new unit prevails. So the end of a unit is known once the
-     * timestamp of the packet after it is. And what a packet gives goes on in
-     * slices, so that a change of speed or of the filters is heard after a
-     * slice and not after a unit. */
+     * samples and lasts a second as a rule. The bridge gives it in pieces, each
+     * rendered when it is asked for, so that a live change of the renderer is
+     * heard after a piece and not after a unit. A bridge that knows nothing of
+     * this gives the whole unit as one piece.
+     *
+     * The time of a unit is where the one before it ends, unless the container's
+     * timestamp is further from that than its rounding explains: a gap, played as
+     * silence, or an overlap, where the new unit prevails. */
     bool long_units;
     double pts_tolerance;       // seconds
     double units_end;           // where the last unit ends (MP_NOPTS_VALUE: none yet)
     double block_end;           // the same, from its own timestamp in the container
-    double *fed;                // timestamps of the packets whose unit is not back yet
-    int num_fed;
-    struct mp_aframe *held;     // the frame being handed on
+    bool unit_open;             // the engine may have more of the current unit
+    double unit_block;          // its timestamp in the container
+    double unit_pts;            // where it plays
+    int64_t unit_frames;        // samples of it received
+    bool unit_cut;              // the next one has started: what comes is dropped
+    bool next_known;            // next_block is that of the packet after it
+    double next_block;          // MP_NOPTS_VALUE: none, or no timestamp
+    struct mp_aframe *held;     // the piece being handed on
+    bool held_waits;            // until it is known whether the unit goes on
     bool held_ends;             // held_end is known
     int held_end;               // samples of it to hand on
     int held_pos;               // samples of it already handed on
@@ -693,12 +703,38 @@ static int engine_call(struct priv *p, struct demux_packet *mpkt, int64_t pts_us
             if (ret < 0)
                 return ret;
             p->header_pending = false;
+            if (p->long_units) {
+                /* An empty packet here tells the bridge that it will be asked
+                 * for the rest of a unit, with empty packets too. */
+                ret = p->dl->process(p->renderer, no_data, 0, INT64_MIN, samples,
+                                     capacity, n_frames, n_ch, out_pts_us);
+                if (ret < 0)
+                    return ret;
+            }
         }
         return p->dl->process(p->renderer, mpkt->buffer, mpkt->len, pts_us,
                               samples, capacity, n_frames, n_ch, out_pts_us);
     }
     return p->dl->drain(p->renderer, samples, capacity, n_frames, n_ch,
                         out_pts_us);
+}
+
+/* OPY: the next piece of the current unit; no samples if it is
+ * over. *drain: whether it comes from what the engine's decode thread holds,
+ * which a retry with a larger buffer must know. */
+static int engine_continue(struct priv *p, int64_t pts_us, float *samples,
+                           size_t capacity, uintptr_t *n_frames, uint32_t *n_ch,
+                           int64_t *out_pts_us, bool *drain)
+{
+    if (!*drain) {
+        int ret = p->dl->process(p->renderer, no_data, 0, pts_us, samples,
+                                 capacity, n_frames, n_ch, out_pts_us);
+        if (ret != 0 || *n_frames > 0 || !p->decode_thread_live)
+            return ret;
+        /* Nothing, or nothing yet. This waits for it. */
+        *drain = true;
+    }
+    return engine_call(p, NULL, 0, samples, capacity, n_frames, n_ch, out_pts_us);
 }
 
 /* The probe is over and the source is channel-based, or never gave a frame to
@@ -731,28 +767,15 @@ static bool follows_on(struct priv *p, double pts)
            fabs(pts - p->units_end) <= LONG_UNIT_DRIFT;
 }
 
-/* OPY: where a unit of `n_frames` samples plays, given its
- * timestamp in the container. */
-static double place_unit(struct mp_filter *da, struct priv *p, double pts,
-                         uintptr_t n_frames)
+/* OPY: the first piece of a unit is there. Find where the unit
+ * plays, given its timestamp in the container. */
+static void place_unit(struct mp_filter *da, struct priv *p)
 {
+    double pts = p->unit_block;
     p->silence = 0;
-    /* It is back from the engine, and so are those before it. */
-    int back = 0;
-    while (back < p->num_fed && fabs(p->fed[back] - pts) > 1e-6)
-        back++;
-    if (back < p->num_fed) {
-        p->num_fed -= back + 1;
-        memmove(p->fed, p->fed + back + 1, p->num_fed * sizeof(p->fed[0]));
-    }
-
     if (pts == MP_NOPTS_VALUE)
-        pts = p->block_end;
-    if (pts == MP_NOPTS_VALUE || p->sample_rate <= 0)
-        return pts;
-    double length = n_frames / (double)p->sample_rate;
-    double block_end = pts + length;
-    if (p->units_end != MP_NOPTS_VALUE) {
+        pts = p->unit_block = p->block_end;
+    if (pts != MP_NOPTS_VALUE && p->units_end != MP_NOPTS_VALUE) {
         double gap = pts - p->units_end;
         if (follows_on(p, pts)) {
             pts = p->units_end;
@@ -763,43 +786,89 @@ static double place_unit(struct mp_filter *da, struct priv *p, double pts,
             MP_WARN(da, "timestamps go back from %f to %f\n", p->units_end, pts);
         }
     }
-    p->units_end = pts + length;
-    p->block_end = block_end;
-    return pts;
+    p->unit_pts = pts;
 }
 
-/* OPY: find where the unit that is held ends: with its last
- * sample, or where the next one starts if that is sooner. Returns false as long
- * as the next packet is not there. */
+/* OPY: count what is received of the current unit as its end. */
+static void update_unit_end(struct priv *p)
+{
+    if (p->unit_pts == MP_NOPTS_VALUE || p->sample_rate <= 0)
+        return;
+    double length = p->unit_frames / (double)p->sample_rate;
+    p->units_end = p->unit_pts + length;
+    p->block_end = p->unit_block + length;
+}
+
+/* OPY: take a piece of the current unit. */
+static void hold_piece(struct mp_filter *da, struct priv *p, struct mp_aframe *piece)
+{
+    int size = mp_aframe_get_size(piece);
+    p->unit_frames += size;
+    update_unit_end(p);
+    if (p->held) {
+        /* It waited to know whether the unit goes on. It does. */
+        int before = mp_aframe_get_size(p->held);
+        struct mp_aframe *both = mp_aframe_create();
+        mp_aframe_config_copy(both, p->held);
+        if (mp_aframe_config_equals(p->held, piece) &&
+            mp_aframe_alloc_data(both, before + size) &&
+            mp_aframe_copy_samples(both, 0, p->held, 0, before) &&
+            mp_aframe_copy_samples(both, before, piece, 0, size))
+        {
+            mp_aframe_set_pts(both, mp_aframe_get_pts(p->held));
+            talloc_free(piece);
+            piece = both;
+        } else {
+            MP_VERBOSE(da, "the output changed: %d samples lost\n", before);
+            talloc_free(both);
+        }
+        talloc_free(p->held);
+    }
+    p->held = piece;
+    p->held_pos = 0;
+    p->held_waits = p->held_ends = false;
+}
+
+/* OPY: find what is to be handed on of the piece that is held:
+ * all of it, or as far as where the next unit starts. Returns false if that is
+ * not known yet: the next packet is not there, or held_waits is set and the
+ * engine must be asked for more of the unit. */
 static bool find_held_end(struct mp_filter *da, struct priv *p)
 {
-    double next = MP_NOPTS_VALUE;
-    if (p->num_fed) {
-        /* With the engine's decode thread on, it has been read already. */
-        next = p->fed[0];
-    } else if (!p->draining) {
+    if (!p->next_known) {
+        /* The packet is only looked at. */
         if (!mp_pin_out_request_data(da->ppins[0]))
             return false;
         struct mp_frame frame = mp_pin_out_read(da->ppins[0]);
+        p->next_block = MP_NOPTS_VALUE;
         if (frame.type == MP_FRAME_PACKET)
-            next = ((struct demux_packet *)frame.data)->pts;
+            p->next_block = ((struct demux_packet *)frame.data)->pts;
         mp_pin_out_unread(da->ppins[0], frame);
+        p->next_known = true;
     }
 
+    int size = mp_aframe_get_size(p->held);
+    double next = p->next_block;
+    if (next != MP_NOPTS_VALUE && p->unit_pts != MP_NOPTS_VALUE &&
+        p->sample_rate > 0)
+    {
+        int64_t overlap = llrint((p->units_end - next) * p->sample_rate);
+        /* If the next one starts before this one even does, there is nothing
+         * right to do: what it overlaps has been played. place_unit() warns. */
+        if (overlap > 0 && next >= p->unit_pts - p->pts_tolerance) {
+            if (!follows_on(p, next)) {
+                MP_VERBOSE(da, "overlap at %f\n", next);
+                size -= MPMIN(overlap, size);
+                p->units_end = next;
+                p->unit_cut = true;
+            } else if (p->unit_open) {
+                p->held_waits = true;
+                return false;
+            }
+        }
+    }
     p->held_ends = true;
-    p->held_end = mp_aframe_get_size(p->held);
-    if (next == MP_NOPTS_VALUE || p->units_end == MP_NOPTS_VALUE ||
-        p->sample_rate <= 0 || follows_on(p, next))
-        return true;
-    double overlap = p->units_end - next;
-    double length = p->held_end / (double)p->sample_rate;
-    /* If the next one starts before this one even does, there is nothing right
-     * to do: what it overlaps has been played. place_unit() warns of it. */
-    if (overlap <= 0 || overlap > length + p->pts_tolerance)
-        return true;
-    MP_VERBOSE(da, "overlap of %f s at %f\n", overlap, next);
-    p->held_end -= MPMIN(llrint(overlap * p->sample_rate), p->held_end);
-    p->units_end = next;
+    p->held_end = size;
     return true;
 }
 
@@ -808,8 +877,11 @@ static void write_held(struct mp_filter *da, struct priv *p)
 {
     if (!mp_pin_in_needs_data(da->ppins[1]))
         return;
-    if (!p->held_ends && !find_held_end(da, p))
+    if (!p->held_ends && !find_held_end(da, p)) {
+        if (p->held_waits)
+            mp_filter_internal_mark_progress(da);
         return;
+    }
 
     int left = p->held_end - p->held_pos;
     if (p->silence <= 0 && left <= 0) {
@@ -856,7 +928,7 @@ static void forget_units(struct priv *p)
     TA_FREEP(&p->held);
     p->silence = 0;
     p->units_end = p->block_end = MP_NOPTS_VALUE;
-    p->num_fed = 0;
+    p->unit_open = p->held_waits = false;
 }
 
 /* Spatial mode: decode + VBAP-render through the engine. */
@@ -864,9 +936,11 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
 {
     struct mp_frame inframe = MP_NO_FRAME;
     struct demux_packet *mpkt = NULL;
-    if (p->draining) {
+    bool more = p->unit_open;   // ask for the next piece of a unit
+    if (p->draining || more) {
         /* End of stream: hand on what the engine still holds, a packet's
-         * audio per pass, then the EOF held back for it. */
+         * audio per pass, then the EOF held back for it. Or in the middle of
+         * a unit: the engine has its packet already. */
         if (!mp_pin_in_needs_data(da->ppins[1]))
             return;
     } else {
@@ -931,10 +1005,21 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
 
     report_heard(p);
 
-    if (p->long_units && mpkt)
-        MP_TARRAY_APPEND(p, p->fed, p->num_fed, mpkt->pts);
-    int ret = engine_call(p, mpkt, pts_us, samples, capacity,
-                          &n_frames, &n_ch, &out_pts_us);
+    if (p->long_units && mpkt) {
+        p->unit_open = true;
+        p->unit_block = pts;
+        p->unit_frames = 0;
+        p->unit_cut = p->next_known = false;
+    }
+    if (more) {
+        pts = p->unit_block;
+        pts_us = pts == MP_NOPTS_VALUE ? INT64_MIN : (int64_t)llrint(pts * 1e6);
+    }
+    bool from_drain = false;
+    int ret = more ? engine_continue(p, pts_us, samples, capacity, &n_frames,
+                                     &n_ch, &out_pts_us, &from_drain)
+                   : engine_call(p, mpkt, pts_us, samples, capacity,
+                                 &n_frames, &n_ch, &out_pts_us);
     /* A short buffer: the packet is decoded and rendered already, and an engine
      * from ABI 0.10 on (Omniphony #570) holds that audio and hands it back when
      * called again with the same packet, without decoding it a second time.
@@ -962,10 +1047,16 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         capacity = (size_t)p->scratch_frames * (size_t)p->scratch_ch_hwm;
         talloc_free(samples);
         samples = talloc_array(NULL, float, capacity);
-        ret = engine_call(p, mpkt, pts_us, samples, capacity,
-                          &n_frames, &n_ch, &out_pts_us);
+        ret = more ? engine_continue(p, pts_us, samples, capacity, &n_frames,
+                                     &n_ch, &out_pts_us, &from_drain)
+                   : engine_call(p, mpkt, pts_us, samples, capacity,
+                                 &n_frames, &n_ch, &out_pts_us);
     }
-    if (ret < 0 && mpkt) {
+    if (more && (ret != 0 || n_frames == 0)) {
+        /* The unit is over, or the engine failed on the rest of it. */
+        p->unit_open = p->held_waits = false;
+    }
+    if (ret < 0 && (mpkt || more)) {
         /* The engine could not decode or render the packet (the bridge
          * rejected it, say). Its audio is lost, the stream is not: drop it and
          * go on with the next one, as mpv's own decoders do. Ending the pass
@@ -999,7 +1090,7 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         goto done;
     }
 
-    if (!mpkt && n_frames == 0) {
+    if (!mpkt && !more && n_frames == 0) {
         /* Drained: nothing is left in the engine, so the EOF can go on. */
         talloc_free(samples);
         if (probe_host && p->num_probe_packets > 0) {
@@ -1014,7 +1105,7 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         return;
     }
 
-    if (p->dl->have_output_packet_pts) {
+    if (p->dl->have_output_packet_pts && !p->long_units) {
         int64_t in_pts = INT64_MIN;
         if (p->dl->output_packet_pts(p->renderer, &in_pts) == 1)
             pts = in_pts == INT64_MIN ? MP_NOPTS_VALUE : in_pts / 1e6;
@@ -1139,8 +1230,15 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
                    p->sample_rate > 0 ? latency * 1000.0 / p->sample_rate : 0.0);
         p->last_latency = latency;
     }
-    if (p->long_units)
-        pts = place_unit(da, p, pts, n_frames);
+    if (p->long_units) {
+        if (p->unit_cut)
+            goto done;      /* the next unit plays there */
+        if (p->unit_frames == 0)
+            place_unit(da, p);
+        pts = p->unit_pts;
+        if (pts != MP_NOPTS_VALUE && p->sample_rate > 0)
+            pts += p->unit_frames / (double)p->sample_rate;
+    }
 
     /* Mapped before the shift below: the engine marks a block where it
      * decoded it, and the listener reaches that block when the content it
@@ -1180,9 +1278,7 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
     memcpy(data[0], samples, n_frames * (size_t)n_ch * sizeof(float));
 
     if (p->long_units) {
-        p->held = out;
-        p->held_pos = 0;
-        p->held_ends = false;
+        hold_piece(da, p, out);
         out = NULL;
     }
 
@@ -1218,7 +1314,7 @@ static void ad_orender_process(struct mp_filter *da)
 {
     struct priv *p = da->priv;
 
-    if (p->held) {
+    if (p->held && !p->held_waits) {
         write_held(da, p);
         return;
     }
