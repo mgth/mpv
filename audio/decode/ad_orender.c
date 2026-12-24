@@ -705,7 +705,9 @@ static int engine_call(struct priv *p, struct demux_packet *mpkt, int64_t pts_us
             p->header_pending = false;
             if (p->long_units) {
                 /* An empty packet here tells the bridge that it will be asked
-                 * for the rest of a unit, with empty packets too. */
+                 * for the rest of a unit, with empty packets too, and that the
+                 * units are put at their time here: it must not add silence for
+                 * those that are missing. */
                 ret = p->dl->process(p->renderer, no_data, 0, INT64_MIN, samples,
                                      capacity, n_frames, n_ch, out_pts_us);
                 if (ret < 0)
