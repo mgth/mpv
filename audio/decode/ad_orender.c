@@ -190,6 +190,8 @@ struct priv {
     bool look_ahead_live;
     bool draining;              // EOF seen: draining the engine before passing it on
     struct mp_frame eof_frame;  // the EOF held back while draining
+    bool end_told;              // the last thing the engine was given is an empty
+                                // packet at the end, and it has given nothing since
     bool source_spatial;        // container/bridge identified object content
     bool source_classified;     // first decoded presentation has been inspected
     bool force_host;            // engine unusable (no layout / create failed): always native
@@ -687,8 +689,8 @@ static void report_engine_errors(struct mp_filter *da, struct priv *p, bool flus
     p->engine_error_report_ns = now + ENGINE_ERROR_INTERVAL_NS;
 }
 
-/* One call into the engine: the packet when there is one, else a drain call
- * at end of stream, for what its decode thread still holds. */
+/* One call into the engine: the packet when there is one, else a drain call,
+ * for what its decode thread still holds. */
 static int engine_call(struct priv *p, struct demux_packet *mpkt, int64_t pts_us,
                        float *samples, size_t capacity, uintptr_t *n_frames,
                        uint32_t *n_ch, int64_t *out_pts_us)
@@ -737,6 +739,42 @@ static int engine_continue(struct priv *p, int64_t pts_us, float *samples,
         *drain = true;
     }
     return engine_call(p, NULL, 0, samples, capacity, n_frames, n_ch, out_pts_us);
+}
+
+/* The end of the stream: what the engine still holds, a packet's audio per call;
+ * no samples once it holds nothing. For OPY, also what the bridge
+ * holds back until it knows what follows, which an empty packet tells. The order
+ * is that of "End of stream" in Omniphony's ABI.md: drain until nothing comes, an
+ * empty packet, drain again, until neither gives anything. *empty: whether the call
+ * is the empty packet, which a retry with a larger buffer must know. */
+static int engine_finish(struct priv *p, float *samples, size_t capacity,
+                         uintptr_t *n_frames, uint32_t *n_ch,
+                         int64_t *out_pts_us, bool *empty)
+{
+    while (1) {
+        int ret;
+        if (*empty) {
+            ret = p->dl->process(p->renderer, no_data, 0, INT64_MIN, samples,
+                                 capacity, n_frames, n_ch, out_pts_us);
+            if (ret > 0)
+                return ret;
+            *empty = false;
+            p->end_told = true;
+        } else {
+            ret = p->dl->drain(p->renderer, samples, capacity, n_frames, n_ch,
+                               out_pts_us);
+            if (ret == 0 && *n_frames == 0) {
+                if (!p->long_units || p->end_told)
+                    return 0;
+                *empty = true;
+                continue;
+            }
+        }
+        if (ret == 0 && *n_frames > 0)
+            p->end_told = false;
+        if (ret != 0 || *n_frames > 0)
+            return ret;
+    }
 }
 
 /* The probe is over and the source is channel-based, or never gave a frame to
@@ -953,10 +991,14 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         if (inframe.type == MP_FRAME_EOF) {
             if (p->engine_errors)
                 report_engine_errors(da, p, true);
-            if (p->decode_thread_live || p->look_ahead_live) {
+            if (p->decode_thread_live || p->look_ahead_live || p->long_units) {
                 /* While probing too: what the engine holds may be the first
                  * audio there is to classify the source from. */
                 p->draining = true;
+                p->end_told = false;
+                /* Nothing follows what comes now. */
+                p->next_known = true;
+                p->next_block = MP_NOPTS_VALUE;
                 p->eof_frame = inframe;
                 mp_filter_internal_mark_progress(da);
             } else if (probe_host && p->num_probe_packets > 0) {
@@ -1018,10 +1060,13 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         pts_us = pts == MP_NOPTS_VALUE ? INT64_MIN : (int64_t)llrint(pts * 1e6);
     }
     bool from_drain = false;
+    bool from_empty = false;
     int ret = more ? engine_continue(p, pts_us, samples, capacity, &n_frames,
                                      &n_ch, &out_pts_us, &from_drain)
-                   : engine_call(p, mpkt, pts_us, samples, capacity,
-                                 &n_frames, &n_ch, &out_pts_us);
+            : mpkt ? engine_call(p, mpkt, pts_us, samples, capacity,
+                                 &n_frames, &n_ch, &out_pts_us)
+                   : engine_finish(p, samples, capacity, &n_frames, &n_ch,
+                                   &out_pts_us, &from_empty);
     /* A short buffer: the packet is decoded and rendered already, and an engine
      * from ABI 0.10 on (Omniphony #570) holds that audio and hands it back when
      * called again with the same packet, without decoding it a second time.
@@ -1051,8 +1096,10 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         samples = talloc_array(NULL, float, capacity);
         ret = more ? engine_continue(p, pts_us, samples, capacity, &n_frames,
                                      &n_ch, &out_pts_us, &from_drain)
-                   : engine_call(p, mpkt, pts_us, samples, capacity,
-                                 &n_frames, &n_ch, &out_pts_us);
+            : mpkt ? engine_call(p, mpkt, pts_us, samples, capacity,
+                                 &n_frames, &n_ch, &out_pts_us)
+                   : engine_finish(p, samples, capacity, &n_frames, &n_ch,
+                                   &out_pts_us, &from_empty);
     }
     if (more && (ret != 0 || n_frames == 0)) {
         /* The unit is over, or the engine failed on the rest of it. */
@@ -1079,8 +1126,8 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         /* A failed drain is not retried: an engine that fails every time
          * would keep this filter spinning. What it still held is given up,
          * and the EOF goes on below. */
-        MP_ERR(da, "orender_drain error %d; dropping what the engine still "
-                   "held\n", ret);
+        MP_ERR(da, "orender error %d at the end; dropping what the engine "
+                   "still held\n", ret);
         n_frames = 0;
     }
     if (p->engine_errors)
