@@ -216,6 +216,7 @@ struct priv {
      * silence, or an overlap, where the new unit prevails. */
     bool long_units;
     double pts_tolerance;       // seconds
+    double pts_drift;           // seconds
     double units_end;           // where the last unit ends (MP_NOPTS_VALUE: none yet)
     double block_end;           // the same, from its own timestamp in the container
     bool unit_open;             // the engine may have more of the current unit
@@ -804,7 +805,7 @@ static bool follows_on(struct priv *p, double pts)
 {
     /* The engine carries timestamps in whole microseconds. */
     return fabs(pts - p->block_end) <= p->pts_tolerance + 1e-6 &&
-           fabs(pts - p->units_end) <= LONG_UNIT_DRIFT;
+           fabs(pts - p->units_end) <= p->pts_drift + 1e-6;
 }
 
 /* OPY: the first piece of a unit is there. Find where the unit
@@ -1532,9 +1533,11 @@ static struct mp_decoder *create(struct mp_filter *parent,
     p->long_units = long_units;
     p->units_end = p->block_end = MP_NOPTS_VALUE;
     p->pts_tolerance = LONG_UNIT_TOLERANCE;
+    p->pts_drift = LONG_UNIT_DRIFT;
     if (long_units && codec->native_tb_den > 0) {
         double tick = codec->native_tb_num / (double)codec->native_tb_den;
         p->pts_tolerance = MPMAX(p->pts_tolerance, tick);
+        p->pts_drift = MPMAX(p->pts_drift, tick);
     }
     /* The hint is provisional: routing follows the *decoded* fact (the
      * engine's has_objects is live), so classification only happens once the
