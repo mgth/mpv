@@ -406,6 +406,21 @@ static void resolve_timestamps(struct tl_part *part, struct demuxer *demuxer)
         part->offset = demuxer->start_time;
 }
 
+// The number of streams, those that come from one track of the file taken together.
+static int count_tracks(struct demuxer *d)
+{
+    int tracks = 0;
+    for (int n = 0; n < demux_get_num_stream(d); n++) {
+        bool seen = false;
+        for (int i = 0; i < n && !seen; i++) {
+            seen = demux_get_stream(d, i)->ff_index ==
+                   demux_get_stream(d, n)->ff_index;
+        }
+        tracks += !seen;
+    }
+    return tracks;
+}
+
 static struct timeline_par *build_timeline(struct timeline *root,
                                            struct tl_root *edl_root,
                                            struct tl_parts *parts)
@@ -552,7 +567,7 @@ static struct timeline_par *build_timeline(struct timeline *root,
             if (!s)
                 continue;
             if (!tl->track_layout ||
-                demux_get_num_stream(s) > demux_get_num_stream(tl->track_layout))
+                count_tracks(s) > count_tracks(tl->track_layout))
                 tl->track_layout = s;
         }
     }
