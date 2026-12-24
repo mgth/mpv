@@ -114,6 +114,9 @@ struct mp_codec_params {
     int bitrate; // compressed bits/sec
     int block_align;
     struct replaygain_data *replaygain_data;
+    // OPY: which presentation of the stream to decode, from 1 on.
+    // 0: not chosen, the default one plays.
+    int presentation;
 
     // STREAM_VIDEO
     bool avi_dts;         // use DTS timing; first frame and DTS is 0

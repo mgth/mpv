@@ -56,6 +56,7 @@
 #include "audio/decode/ad_orender.h"
 #include "common/orender_abi.h"
 #include "common/orender_dl.h"
+#include "common/opy_header.h"
 
 /* The option struct lives in ad_orender.h (shared with the liborender runtime
  * loader, which needs the library path before any decoder exists). */
@@ -1499,7 +1500,8 @@ static struct mp_decoder *create(struct mp_filter *parent,
         header_len = size;
     }
 
-    /* The bridge reads this one as it is. */
+    /* The bridge reads this one as it is, or nearly so. */
+    uint8_t *own_header = NULL;
     bool long_units = strcmp(codec->codec, "opy") == 0;
     if (long_units) {
         header = codec->extradata;
@@ -1509,11 +1511,31 @@ static struct mp_decoder *create(struct mp_filter *parent,
                                 "(CodecPrivate)\n");
             return NULL;
         }
+        if (codec->presentation > 0) {
+            /* The engine takes the choice of a presentation from its
+             * configuration only, when it starts, so it can not be told which
+             * one this track is. Instead, the bridge gets a header that lists no
+             * other. The configuration then changes nothing: if it asks for a
+             * presentation that is not there, the bridge plays the first one. */
+            bstr chosen = opy_select_presentation(NULL,
+                (bstr){codec->extradata, codec->extradata_size},
+                codec->presentation - 1);
+            if (!chosen.len) {
+                mp_err(parent->log, "OPY track without its "
+                                    "presentation %d\n", codec->presentation);
+                return NULL;
+            }
+            header = own_header = chosen.start;
+            header_len = chosen.len;
+        }
     }
 
     struct mp_filter *da = mp_filter_create(parent, &ad_orender_filter);
-    if (!da)
+    if (!da) {
+        talloc_free(own_header);
         return NULL;
+    }
+    talloc_steal(da, own_header);
 
     mp_filter_add_pin(da, MP_PIN_IN, "in");
     mp_filter_add_pin(da, MP_PIN_OUT, "out");
