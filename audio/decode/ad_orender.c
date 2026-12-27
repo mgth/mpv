@@ -112,6 +112,11 @@ enum { SCRATCH_FRAMES = 4096, SCRATCH_RETRIES = 4 };
 /* The least time between two reports of packets the engine failed on. */
 #define ENGINE_ERROR_INTERVAL_NS MP_TIME_S_TO_NS(1)
 
+/* How many packets a probe keeps for the native decoder before it gives up on a
+ * decoded frame to tell the source from: over 3 s of the codec with the
+ * shortest packets (1/1200 s), far more than an engine needs to give one. */
+#define MAX_PROBE_PACKETS 4096
+
 /* Where the listener is, in demuxer-timestamp microseconds (INT64_MIN: not
  * playing). Written by the player as it feeds the AO, read by the decoder,
  * which may run on another thread. Process-wide: there is one AO. */
@@ -821,8 +826,9 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
     if (!mpkt && n_frames == 0) {
         /* Drained: nothing is left in the engine, so the EOF can go on. */
         talloc_free(samples);
-        if (probe_host) {
-            /* Not one frame to classify from. */
+        if (probe_host && p->num_probe_packets > 0) {
+            /* Not one frame to classify from. (With no packet either, nothing
+             * is known of the source: it is probed again after a seek.) */
             probed_host(da, p);
             return;
         }
@@ -997,6 +1003,12 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
 done:
     talloc_free(samples);
     talloc_free(mpkt);
+    if (probe_host && p->num_probe_packets >= MAX_PROBE_PACKETS) {
+        MP_WARN(da, "no frame from orender in %d packets; decoding natively\n",
+                p->num_probe_packets);
+        probed_host(da, p);
+        return;
+    }
     if (out) {
         mp_pin_in_write(da->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, out));
     } else if (failed) {
