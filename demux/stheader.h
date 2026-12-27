@@ -103,6 +103,10 @@ struct mp_codec_params {
     // only before the demuxer open call returns.
     struct demux_packet *first_packet;
 
+    // The source is live, as far as can be told: it cannot be read ahead of
+    // what plays. Set by the player before it creates a decoder.
+    bool live;
+
     // STREAM_AUDIO
     int samplerate;
     struct mp_chmap channels;

@@ -164,6 +164,9 @@ struct priv {
      * with its own timestamp, and what the engine still holds at end of
      * stream is drained before the EOF goes on. */
     bool decode_thread_live;
+    /* The engine may hold half a second of packets back while an option of
+     * the user's needs it (ABI minor >= 13): same consequences. */
+    bool look_ahead_live;
     bool draining;              // EOF seen: draining the engine before passing it on
     struct mp_frame eof_frame;  // the EOF held back while draining
     bool source_spatial;        // container/bridge identified object content
@@ -658,6 +661,26 @@ static int engine_call(struct priv *p, struct demux_packet *mpkt, int64_t pts_us
                         out_pts_us);
 }
 
+/* The probe is over and the source is channel-based, or never gave a frame to
+ * tell from: the native decoder plays it from the first packet probed, and
+ * then the EOF, when it has been read. The decoded fact, or the lack of any,
+ * overrides the provisional container hint: left on, it would bounce the next
+ * packet back to the spatial path, away from the packets to replay. */
+static void probed_host(struct mp_filter *da, struct priv *p)
+{
+    if (p->eof_frame.type) {
+        MP_TARRAY_APPEND(p, p->probe_packets, p->num_probe_packets, p->eof_frame);
+        p->eof_frame = MP_NO_FRAME;
+    }
+    p->draining = false;
+    p->source_spatial = false;
+    p->source_classified = true;
+    p->active_path = PATH_HOST;
+    p->dl->overlay_set_rendering(0);
+    p->dl->overlay_clear();
+    process_host(da, p);
+}
+
 /* Spatial mode: decode + VBAP-render through the engine. */
 static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_host)
 {
@@ -668,7 +691,6 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
          * audio per pass, then the EOF held back for it. */
         if (!mp_pin_in_needs_data(da->ppins[1]))
             return;
-        probe_host = false;
     } else {
         if (!mp_pin_can_transfer_data(da->ppins[1], da->ppins[0]))
             return;
@@ -677,17 +699,15 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         if (inframe.type == MP_FRAME_EOF) {
             if (p->engine_errors)
                 report_engine_errors(da, p, true);
-            if (probe_host && p->num_probe_packets > 0) {
-                MP_TARRAY_APPEND(p, p->probe_packets, p->num_probe_packets, inframe);
-                p->source_classified = true;
-                p->active_path = PATH_HOST;
-                p->dl->overlay_set_rendering(0);
-                p->dl->overlay_clear();
-                process_host(da, p);
-            } else if (p->decode_thread_live) {
+            if (p->decode_thread_live || p->look_ahead_live) {
+                /* While probing too: what the engine holds may be the first
+                 * audio there is to classify the source from. */
                 p->draining = true;
                 p->eof_frame = inframe;
                 mp_filter_internal_mark_progress(da);
+            } else if (probe_host && p->num_probe_packets > 0) {
+                p->eof_frame = inframe;
+                probed_host(da, p);
             } else {
                 mp_pin_in_write(da->ppins[1], inframe);
             }
@@ -773,12 +793,18 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         p->engine_errors++;
         p->engine_error_code = ret;
         report_engine_errors(da, p, false);
+        if (probe_host) {
+            /* The packet at fault may be one before it: the native decoder is
+             * to have them all. */
+            MP_TARRAY_APPEND(p, p->probe_packets, p->num_probe_packets, inframe);
+            mpkt = NULL;
+        }
         goto done;
     }
     if (ret < 0) {
         /* A failed drain is not retried: an engine that fails every time
-         * would keep this filter spinning. What it still held, a packet or so
-         * of audio, is given up, and the EOF goes on below. */
+         * would keep this filter spinning. What it still held is given up,
+         * and the EOF goes on below. */
         MP_ERR(da, "orender_drain error %d; dropping what the engine still "
                    "held\n", ret);
         n_frames = 0;
@@ -794,10 +820,15 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
 
     if (!mpkt && n_frames == 0) {
         /* Drained: nothing is left in the engine, so the EOF can go on. */
+        talloc_free(samples);
+        if (probe_host) {
+            /* Not one frame to classify from. */
+            probed_host(da, p);
+            return;
+        }
         p->draining = false;
         mp_pin_in_write(da->ppins[1], p->eof_frame);
         p->eof_frame = MP_NO_FRAME;
-        talloc_free(samples);
         return;
     }
 
@@ -807,7 +838,7 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
             pts = in_pts == INT64_MIN ? MP_NOPTS_VALUE : in_pts / 1e6;
     }
 
-    if (probe_host) {
+    if (probe_host && mpkt) {
         /* Keep ownership of every packet until the bridge can classify the
          * first decoded presentation. If it is a plain channel stream, replay
          * these packets into the native decoder so probing loses no audio. */
@@ -828,19 +859,10 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         p->dl->overlay_set_rendering(1);
     } else if (probe_host && n_frames > 0) {
         /* The bridge produced a real non-object frame: classification is now
-         * definitive. The decoded fact overrides the provisional container
-         * hint — this presentation is channel-based, not object content — so
-         * clear source_spatial too, else the next packet's routing
-         * (host = !source_spatial && …) would bounce it back to the spatial
-         * path and render HostPassthrough silence. Discard the probe render
-         * and replay from packet zero via the native child. */
-        p->source_spatial = false;
-        p->source_classified = true;
-        p->active_path = PATH_HOST;
-        p->dl->overlay_set_rendering(0);
-        p->dl->overlay_clear();
+         * definitive. Discard the probe render and replay from packet zero
+         * via the native child. */
         talloc_free(samples);
-        process_host(da, p);
+        probed_host(da, p);
         return;
     }
 
@@ -996,18 +1018,19 @@ static void ad_orender_process(struct mp_filter *da)
 {
     struct priv *p = da->priv;
 
-    /* Past the EOF, only the drain is left: it goes through the spatial path
-     * whatever the live mode says, since only the engine holds that audio. */
-    if (p->draining) {
-        process_spatial(da, p, false);
-        return;
-    }
-
     /* The live channel mode only selects what to do with channel-based sources.
      * Object content identified by the container or bridge always stays on the
      * spatial path, whatever the channel render mode says. */
     int mode = p->renderer ? p->dl->channel_mode(p->renderer) : 0;
     bool probe_host = !p->force_host && !p->source_classified && mode != 1;
+
+    /* Past the EOF, only the drain is left: it goes through the spatial path
+     * whatever the live mode says, since only the engine holds that audio. */
+    if (p->draining) {
+        process_spatial(da, p, probe_host);
+        return;
+    }
+
     bool host = p->force_host || (!probe_host && !p->source_spatial && mode != 1);
     int path = host ? PATH_HOST : PATH_SPATIAL;
 
@@ -1233,6 +1256,18 @@ static struct mp_decoder *create(struct mp_filter *parent,
             p->dl->set_option(p->renderer, "decode_thread", "live") == 0;
         MP_VERBOSE(da, "decode thread: %s\n", p->decode_thread_live
                    ? "follows the decode_thread option" : "not offered");
+    }
+
+    /* Let the engine hold packets back while an option of the user's needs to
+     * know what comes next (object_curves), on the same grounds; never on a
+     * live source, where half a second is not there to be read (an engine
+     * older than ABI minor 13 answers -1 for the unknown key). */
+    if (p->renderer && p->dl->have_output_packet_pts) {
+        bool offered = p->dl->set_option(p->renderer, "look_ahead",
+                                         codec->live ? "off" : "live") == 0;
+        p->look_ahead_live = offered && !codec->live;
+        MP_VERBOSE(da, "look-ahead: %s\n", !offered ? "not offered" :
+                   codec->live ? "off, live source" : "follows the user's options");
     }
 
     /* Tell the engine where the listener is, so Studio can follow the sound
