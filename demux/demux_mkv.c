@@ -143,8 +143,7 @@ typedef struct mkv_track {
     // the track plays as far as that. 0 if the cues state one.
     bool codec_state;
     int64_t codec_state_pos;
-    // The blocks can not be decoded from some point on: drop them all.
-    bool unusable;
+    bool codec_state_reported;
 
     int default_track;
     int forced_track;
@@ -3238,16 +3237,18 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
     if (!track_is_selected(track))
         return 0;
 
-    if (track->long_blocks && !track->unusable && track->codec_state &&
+    if (track->long_blocks && track->codec_state &&
         block_info->filepos >= track->codec_state_pos)
     {
-        // The blocks from here on need the new state, wherever a seek goes.
-        MP_ERR(demuxer, "Track %u: CodecState is not supported with '%s'; "
-               "nothing more of the track plays.\n", track->tnum, track->codec_id);
-        track->unusable = true;
-    }
-    if (track->unusable)
+        // The blocks from here on need the new state. Those before still play.
+        if (!track->codec_state_reported) {
+            MP_ERR(demuxer, "Track %u: CodecState is not supported with '%s'; "
+                   "the track can not be played to its end.\n",
+                   track->tnum, track->codec_id);
+        }
+        track->codec_state_reported = true;
         return 0;
+    }
 
     current_pts = tc / 1e9 - track->codec_delay;
 
