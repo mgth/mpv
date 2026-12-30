@@ -181,6 +181,8 @@ struct priv {
      * packet still does not fit at the widest layout, and kept, so a stream
      * with longer packets costs one retry once, not one per packet. */
     int scratch_frames;
+    float *scratch;
+    struct mp_aframe_pool *pool;    // for the frames handed on
     /* The engine follows the user's decode_thread option (ABI minor >= 11):
      * a packet's audio may come back a few calls after the packet, stamped
      * with its own timestamp, and what the engine still holds at end of
@@ -879,7 +881,7 @@ static void hold_piece(struct mp_filter *da, struct priv *p, struct mp_aframe *p
         struct mp_aframe *both = mp_aframe_create();
         mp_aframe_config_copy(both, p->held);
         if (mp_aframe_config_equals(p->held, piece) &&
-            mp_aframe_alloc_data(both, before + size) &&
+            mp_aframe_pool_allocate(p->pool, both, before + size) >= 0 &&
             mp_aframe_copy_samples(both, 0, p->held, 0, before) &&
             mp_aframe_copy_samples(both, before, piece, 0, size))
         {
@@ -963,6 +965,16 @@ static void write_held(struct mp_filter *da, struct priv *p)
         mp_filter_internal_mark_progress(da);
         return;
     }
+    if (p->silence <= 0 && p->held_pos == 0 &&
+        left <= MPMAX(SLICE_FRAMES, p->sample_rate / 20))
+    {
+        /* As a rule: a piece goes on as it is, 40 ms long. */
+        struct mp_aframe *piece = p->held;
+        p->held = NULL;
+        mp_aframe_set_size(piece, left);
+        mp_pin_in_write(da->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, piece));
+        return;
+    }
     int n = p->silence > 0 ? MPMIN(p->silence, SLICE_FRAMES)
                            : MPMIN(left, SLICE_FRAMES);
     double rate = mp_aframe_get_effective_rate(p->held);
@@ -970,7 +982,7 @@ static void write_held(struct mp_filter *da, struct priv *p)
 
     struct mp_aframe *slice = mp_aframe_create();
     mp_aframe_config_copy(slice, p->held);
-    bool ok = mp_aframe_alloc_data(slice, n);
+    bool ok = mp_aframe_pool_allocate(p->pool, slice, n) >= 0;
     if (ok) {
         ok = p->silence > 0
              ? mp_aframe_set_silence(slice, 0, n)
@@ -1072,7 +1084,8 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
     if (p->scratch_frames <= 0)
         p->scratch_frames = SCRATCH_FRAMES;
     size_t capacity = (size_t)p->scratch_frames * (size_t)p->scratch_ch_hwm;
-    float *samples = talloc_array(NULL, float, capacity);
+    MP_TARRAY_GROW(p, p->scratch, capacity - 1);
+    float *samples = p->scratch;
 
     uintptr_t n_frames = 0;
     uint32_t n_ch = 0;
@@ -1126,8 +1139,8 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
                        "with %d frames x %d ch\n", capacity, p->scratch_frames,
                    p->scratch_ch_hwm);
         capacity = (size_t)p->scratch_frames * (size_t)p->scratch_ch_hwm;
-        talloc_free(samples);
-        samples = talloc_array(NULL, float, capacity);
+        MP_TARRAY_GROW(p, p->scratch, capacity - 1);
+        samples = p->scratch;
         ret = more ? engine_continue(p, pts_us, samples, capacity, &n_frames,
                                      &n_ch, &out_pts_us, &from_drain)
             : mpkt ? engine_call(p, mpkt, pts_us, samples, capacity,
@@ -1175,7 +1188,6 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
 
     if (!mpkt && !more && n_frames == 0) {
         /* Drained: nothing is left in the engine, so the EOF can go on. */
-        talloc_free(samples);
         if (probe_host && p->num_probe_packets > 0) {
             /* Not one frame to classify from. (With no packet either, nothing
              * is known of the source: it is probed again after a seek.) */
@@ -1217,7 +1229,6 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         /* The bridge produced a real non-object frame: classification is now
          * definitive. Discard the probe render and replay from packet zero
          * via the native child. */
-        talloc_free(samples);
         probed_host(da, p);
         return;
     }
@@ -1343,7 +1354,7 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
     mp_aframe_set_pts(out, pts);
 
     /* format + rate + chmap must be set before allocating the data buffer. */
-    if (!mp_aframe_alloc_data(out, n_frames)) {
+    if (mp_aframe_pool_allocate(p->pool, out, n_frames) < 0) {
         MP_ERR(da, "failed to allocate output frame (%zu frames, %u ch)\n",
                n_frames, n_ch);
         TA_FREEP(&out);
@@ -1366,7 +1377,6 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
     }
 
 done:
-    talloc_free(samples);
     talloc_free(mpkt);
     if (probe_host && p->num_probe_packets >= MAX_PROBE_PACKETS) {
         MP_WARN(da, "no frame from orender in %d packets; decoding natively\n",
@@ -1584,6 +1594,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
     struct priv *p = da->priv;
     p->log = da->log;
     p->codec = codec;
+    p->pool = mp_aframe_pool_create(p);
     p->sample_rate = codec->samplerate;
     p->active_path = PATH_NONE;
     p->source_spatial = codec_is_spatial_hint(codec);
