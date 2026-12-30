@@ -196,6 +196,7 @@ struct priv {
     bool source_spatial;        // container/bridge identified object content
     bool source_classified;     // first decoded presentation has been inspected
     bool force_host;            // engine unusable (no layout / create failed): always native
+    bool gave_up;               // the same without a native decoder: the EOF is out
     /* IAMF and OPY: the engine's bridge needs the start of the
      * stream (the IA sequence's descriptor OBUs; the header and the programme)
      * before any unit, and the containers carry it out of band (CodecPrivate /
@@ -515,7 +516,11 @@ static bool build_chmap(struct priv *p)
  * to its own audio output. */
 static void no_output_chmap(struct mp_filter *da, struct priv *p)
 {
-    if (p->layout_channels > MP_NUM_CHANNELS) {
+    if (p->engine_only) {
+        MP_ERR(da, "the speaker layout has %u channels, and mpv plays 1 to %d "
+                   "(check it in your omniphony config)\n",
+               p->layout_channels, MP_NUM_CHANNELS);
+    } else if (p->layout_channels > MP_NUM_CHANNELS) {
         MP_ERR(da, "the speaker layout has %u channels and mpv carries at most "
                    "%d: decoding natively instead, without spatial rendering "
                    "(play a layout this wide with the standalone orender "
@@ -526,6 +531,27 @@ static void no_output_chmap(struct mp_filter *da, struct priv *p)
                     "omniphony config)\n");
     }
     p->force_host = true;
+}
+
+/* No layout to play on, and no native decoder for this codec: the track ends
+ * here, until a seek. Its packets are still taken, or they would fill the
+ * demuxer's queue, which the other tracks need. */
+static void give_up(struct mp_filter *da, struct priv *p)
+{
+    if (!p->gave_up) {
+        if (!mp_pin_in_needs_data(da->ppins[1]))
+            return;
+        MP_ERR(da, "nothing else decodes '%s': the track stops here\n",
+               p->codec->codec);
+        p->gave_up = true;
+        mp_pin_in_write(da->ppins[1], MP_EOF_FRAME);
+    }
+    if (mp_pin_out_request_data(da->ppins[0])) {
+        struct mp_frame frame = mp_pin_out_read(da->ppins[0]);
+        if (frame.type != MP_FRAME_EOF)
+            mp_filter_internal_mark_progress(da);
+        mp_frame_unref(&frame);
+    }
 }
 
 /* Try each entry in `sel` with `fns->create`, stopping at the first success. */
@@ -1371,6 +1397,11 @@ static void ad_orender_process(struct mp_filter *da)
 {
     struct priv *p = da->priv;
 
+    if (p->engine_only && p->force_host) {
+        give_up(da, p);
+        return;
+    }
+
     if (p->held && !p->held_waits) {
         write_held(da, p);
         return;
@@ -1441,6 +1472,8 @@ static void ad_orender_reset(struct mp_filter *da)
     clear_probe_packets(p);
     p->checked_spatial = false;
     p->active_path = PATH_NONE;
+    if (p->engine_only)
+        p->force_host = p->gave_up = false; // the layout may be another one now
     /* A seek past the EOF: the engine reset above discarded what was left. */
     p->draining = false;
     mp_frame_unref(&p->eof_frame);
@@ -1625,6 +1658,22 @@ static struct mp_decoder *create(struct mp_filter *parent,
     };
 
     p->renderer = p->dl->create(&cfg);
+    if (p->engine_only) {
+        /* Without a native decoder to go on with, say so now: the player then
+         * plays the file without this track. */
+        if (!p->renderer) {
+            MP_ERR(da, "orender_create failed, and nothing else decodes '%s'; "
+                       "the reason is on stderr (if no decoder bridge loaded, "
+                       "see render.bridge_paths in your omniphony config or "
+                       "--ad-orender-bridge-path)\n", codec->codec);
+        } else if (!build_chmap(p) && p->chmap.num == 0) {
+            no_output_chmap(da, p);
+        }
+        if (!p->renderer || p->force_host) {
+            talloc_free(da);
+            return NULL;
+        }
+    }
     if (!p->renderer) {
         /* The engine could not start (e.g. no decoder bridge loaded from
          * render.bridge_paths). Rather than leave the track with no decoder at
