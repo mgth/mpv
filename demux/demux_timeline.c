@@ -117,16 +117,22 @@ static bool same_lang(struct sh_stream *a, struct sh_stream *b)
     return a->lang && b->lang && strcasecmp(a->lang, b->lang) == 0;
 }
 
-// Whether both state a language, and not the same one, regions left aside. This
-// only counts for the languages of one Matroska track, which are there to be told
-// apart: for other streams, playing something is better than playing nothing.
+// The same, however it is written ("fr", "fra"), and regions left aside.
+static bool match_lang(struct sh_stream *a, struct sh_stream *b)
+{
+    return a->lang && b->lang &&
+           (mp_match_lang((char *[]){a->lang, NULL}, b->lang) ||
+            mp_match_lang((char *[]){b->lang, NULL}, a->lang));
+}
+
+// Whether both state a language, and not the same one. This only counts for the
+// languages of one Matroska track, which are there to be told apart: for other
+// streams, playing something is better than playing nothing.
 static bool other_lang(struct sh_stream *a, struct sh_stream *b)
 {
     if (a->codec->presentation <= 0 && b->codec->presentation <= 0)
         return false;
-    return a->lang && b->lang &&
-           !mp_match_lang((char *[]){a->lang, NULL}, b->lang) &&
-           !mp_match_lang((char *[]){b->lang, NULL}, a->lang);
+    return a->lang && b->lang && !match_lang(a, b);
 }
 
 // Create mapping from segment streams to virtual timeline streams.
@@ -148,7 +154,7 @@ static void associate_streams(struct demuxer *demuxer,
     // same ID, if one Matroska track holds several languages. Such a stream takes
     // the one with its language first, and never one with another language.
     // By default pick the first matching stream that is left.
-    enum { ID_AND_LANG, ID, LANG, TYPE, NUM_PASSES };
+    enum { ID_AND_LANG, ID_AND_MATCH, ID, LANG, MATCH, TYPE, NUM_PASSES };
     for (int pass = 0; pass < NUM_PASSES; pass++) {
         for (int n = 0; n < num_streams; n++) {
             struct sh_stream *sh = demux_get_stream(seg->d, n);
@@ -164,7 +170,11 @@ static void associate_streams(struct demuxer *demuxer,
                 if ((pass == ID_AND_LANG || pass == LANG) &&
                     !same_lang(sh, vs->sh))
                     continue;
-                if (pass == LANG && sh->codec->presentation <= 0 &&
+                if ((pass == ID_AND_MATCH || pass == MATCH) &&
+                    !match_lang(sh, vs->sh))
+                    continue;
+                if ((pass == LANG || pass == MATCH) &&
+                    sh->codec->presentation <= 0 &&
                     vs->sh->codec->presentation <= 0)
                     continue;
                 if (other_lang(sh, vs->sh))
