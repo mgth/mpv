@@ -18,6 +18,8 @@
 #ifndef MP_OPY_HEADER_H
 #define MP_OPY_HEADER_H
 
+#include <stdbool.h>
+
 #include "misc/bstr.h"
 
 // The header of an OPY stream: what its Matroska track has as
@@ -34,9 +36,14 @@ struct opy_presentation {
     bstr language;      // BCP 47 if the encoder did well, empty if not stated
 };
 
-// Return the sample rate of the stream, in Hz. Return 0 if its HEAD block is damaged or
-// not understood, or states a rate that a stream can not have.
-int opy_get_sample_rate(bstr header);
+struct opy_format {
+    int sample_rate;    // Hz
+    int unit_size;      // samples of a unit: exceptions are shorter, none longer
+};
+
+// Return false if the HEAD block is damaged or not understood, or states values that
+// a stream can not have.
+bool opy_get_format(bstr header, struct opy_format *format);
 
 // Set *list to the presentations of the stream, in its order: the first one is
 // the default one. Return how many there are. If there is none, too many of them,

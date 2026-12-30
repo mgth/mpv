@@ -129,32 +129,40 @@ static int count_payload(bstr payload)
     return num;
 }
 
-static void test_sample_rate(void)
+static void test_format(void)
 {
-    static const struct { const char *bytes; int len; int rate; } rates[] = {
-        {"\x80\xf7\x02", 3, 48000},
-        {"\xc4\xd8\x02", 3, 44100},
-        {"\xc0\x3e",     2, 8000},
-        {"\xbf\x3e",     2, 0},
-        {"\x80\xdc\x0b", 3, 192000},
-        {"\x81\xdc\x0b", 3, 0},
-        {"\x00",         1, 0},
-        {"\x80\xf7\x82\x80\x80\x80\x80\x80\x01", 9, 0},
+    const struct { bstr rate, unit; int rate_is, unit_is; } heads[] = {
+        // 0, 0: refused
+        {ITEM("\x80\xf7\x02"), ITEM("\xc0\xbb\x01"),  48000, 24000},
+        {ITEM("\xc4\xd8\x02"), ITEM("\x01"),          44100, 1},
+        {ITEM("\xc0\x3e"),     ITEM("\x80\xcc\x3a"),  8000,  960000},
+        {ITEM("\x80\xdc\x0b"), ITEM("\x81\xcc\x3a"),  0,     0},
+        {ITEM("\x80\xdc\x0b"), ITEM("\x00"),          0,     0},
+        {ITEM("\x80\xdc\x0b"), ITEM("\x01"),          192000, 1},
+        {ITEM("\x81\xdc\x0b"), ITEM("\x01"),          0,     0},
+        {ITEM("\xbf\x3e"),     ITEM("\x01"),          0,     0},
+        {ITEM("\x00"),         ITEM("\x01"),          0,     0},
+        {ITEM("\x80\xf7\x82\x80\x80\x80\x80\x80\x01"), ITEM("\x01"), 0, 0},
     };
-    for (int n = 0; n < MP_ARRAY_SIZE(rates); n++) {
+    for (int n = 0; n < MP_ARRAY_SIZE(heads); n++) {
         bstr payload = {0};
         add(&payload, head, 2);                             // version, tools
-        add(&payload, rates[n].bytes, rates[n].len);
-        add(&payload, head + 5, sizeof(head) - 1 - 5);      // the rest
+        bstr_xappend(NULL, &payload, heads[n].rate);
+        add(&payload, head + 5, 1);                         // bit depth
+        bstr_xappend(NULL, &payload, heads[n].unit);
+        add(&payload, head + 9, sizeof(head) - 1 - 9);      // the rest
         bstr h = {0};
         ADD(&h, "OPY1");
         add_block(&h, 1, payload);
-        assert_int_equal(opy_get_sample_rate(h), rates[n].rate);
+        struct opy_format format = {0};
+        assert_int_equal(opy_get_format(h, &format), heads[n].rate_is > 0);
+        assert_int_equal(format.sample_rate, heads[n].rate_is);
+        assert_int_equal(format.unit_size, heads[n].unit_is);
         h.start[h.len - 1] ^= 1;
-        assert_int_equal(opy_get_sample_rate(h), 0);
+        assert_false(opy_get_format(h, &format));
         h.start[h.len - 1] ^= 1;
         for (size_t len = 0; len < h.len; len++)
-            assert_int_equal(opy_get_sample_rate(bstr_splice(h, 0, len)), 0);
+            assert_false(opy_get_format(bstr_splice(h, 0, len), &format));
         talloc_free(h.start);
         talloc_free(payload.start);
     }
@@ -346,7 +354,7 @@ static void test_elements(void)
 
 int main(void)
 {
-    test_sample_rate();
+    test_format();
     test_choice();
     test_lists();
     test_blocks();

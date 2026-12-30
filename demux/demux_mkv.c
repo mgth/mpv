@@ -138,6 +138,7 @@ typedef struct mkv_track {
     // exact length: a seek must return the block that began before its target
     // (see block_reaches_target()).
     bool long_blocks;
+    int64_t long_block_span;    // none lasts longer (nanoseconds); 0: unknown
     // A block with a CodecState was met, or the cues state one.
     bool codec_state;
     // The blocks can not be decoded from some point on: drop them all.
@@ -2260,11 +2261,16 @@ static int demux_mkv_open_audio(demuxer_t *demuxer, mkv_track_t *track)
         extradata_len = header.len;
         // The stream knows better than its container. If this one can not be
         // read, the decoder refuses it.
-        int rate = opy_get_sample_rate(header);
-        if (rate && rate != sh_a->samplerate) {
-            MP_WARN(demuxer, "Track %u: the container states %d Hz, "
-                    "the stream %d Hz.\n", track->tnum, sh_a->samplerate, rate);
-            sh_a->samplerate = rate;
+        struct opy_format format;
+        if (opy_get_format(header, &format)) {
+            if (format.sample_rate != sh_a->samplerate) {
+                MP_WARN(demuxer, "Track %u: the container states %d Hz, "
+                        "the stream %d Hz.\n", track->tnum, sh_a->samplerate,
+                        format.sample_rate);
+                sh_a->samplerate = format.sample_rate;
+            }
+            track->long_block_span =
+                llrint(format.unit_size * 1e9 / format.sample_rate);
         }
         // The elements of a stream are not loudspeaker channels: Channels is a
         // constant that says nothing, so state none.
@@ -3174,14 +3180,13 @@ exit:
     return res;
 }
 
-// How long a block of a long_blocks track may last, in nanoseconds. Without any
-// statement in the file, a second, the usual length: assuming too much only
-// costs the decoding of a block that is then cut off. No block lasts ten minutes,
-// whatever a broken file says.
+// How long a block of a long_blocks track may last, in nanoseconds. Only the
+// stream knows: DefaultDuration and BlockDuration may be missing, wrong, or
+// rounded to nothing. Assuming too much only costs the decoding of a block that
+// is then cut off, so take a second if a header can not be read.
 static int64_t long_block_span(mkv_track_t *track)
 {
-    double span = track->default_duration > 0 ? track->default_duration : 1.0;
-    return llrint(MPMIN(span, 600.0) * 1e9);
+    return track->long_block_span > 0 ? track->long_block_span : 1000000000;
 }
 
 // Whether a block that starts before the target of a seek lasts beyond it. With
@@ -3189,11 +3194,8 @@ static int64_t long_block_span(mkv_track_t *track)
 // their whole length without sound.
 static bool block_reaches_target(mkv_demuxer_t *mkv_d, struct block_info *block)
 {
-    int64_t span = block->duration_known
-                   ? (int64_t)MPMIN(block->duration, INT64_MAX / 2)
-                   : long_block_span(block->track);
     return block->track->long_blocks &&
-           block->timecode > mkv_d->long_blocks_from - span;
+           block->timecode > mkv_d->long_blocks_from - long_block_span(block->track);
 }
 
 static int handle_block(demuxer_t *demuxer, struct block_info *block_info)

@@ -37,6 +37,9 @@ enum {
 #define MIN_RATE 8000
 #define MAX_RATE 192000
 
+// The most samples in a unit.
+#define MAX_UNIT 960000
+
 // The rest of some data. Once a read has failed, all that follow fail too.
 struct reader {
     bstr left;
@@ -125,18 +128,25 @@ static struct block read_block(struct reader *r)
     return b;
 }
 
+// The values of a HEAD block that are of use here, whatever they are.
+struct head {
+    uint64_t rate;
+    uint64_t unit_size;
+};
+
 // Return the number of elements that a HEAD block states, 0 if it is not usable.
-// Set *rate to the sample rate that it states, whatever it is.
-static int read_head(bstr payload, uint64_t *rate)
+static int read_head(bstr payload, struct head *head)
 {
     struct reader r = {payload};
     bstr version = read_bytes(&r, 1);
     if (!version.len || version.start[0] != 1)
         return 0;
     read_uv(&r);                // tools
-    *rate = read_uv(&r);
-    // bit_depth, unit_size, block_size, step_size, total, largest_unit
-    for (int n = 0; n < 6; n++)
+    head->rate = read_uv(&r);
+    read_uv(&r);                // bit_depth
+    head->unit_size = read_uv(&r);
+    // block_size, step_size, total, largest_unit
+    for (int n = 0; n < 4; n++)
         read_uv(&r);
     uint64_t elements = read_uv(&r);
     return r.failed || elements > 255 ? 0 : elements;
@@ -168,22 +178,25 @@ static bool read_presentation(bstr data, int elements, struct opy_presentation *
 }
 
 // Read "OPY1" and the HEAD block, as read_head() does.
-static int read_start(struct reader *r, uint64_t *rate)
+static int read_start(struct reader *r, struct head *res)
 {
     if (!bstr_equals0(read_bytes(r, 4), "OPY1"))
         return 0;
     struct block head = read_block(r);
     if (head.type != BLOCK_HEAD || !head.good)
         return 0;
-    return read_head(head.payload, rate);
+    return read_head(head.payload, res);
 }
 
-int opy_get_sample_rate(bstr header)
+bool opy_get_format(bstr header, struct opy_format *format)
 {
-    uint64_t rate;
-    if (!read_start(&(struct reader){header}, &rate))
-        return 0;
-    return rate >= MIN_RATE && rate <= MAX_RATE ? rate : 0;
+    struct head head;
+    if (!read_start(&(struct reader){header}, &head) ||
+        head.rate < MIN_RATE || head.rate > MAX_RATE ||
+        head.unit_size < 1 || head.unit_size > MAX_UNIT)
+        return false;
+    *format = (struct opy_format){head.rate, head.unit_size};
+    return true;
 }
 
 struct layout {
@@ -201,8 +214,8 @@ static bool read_header(void *talloc_ctx, bstr header, int index,
 {
     *l = (struct layout){0};
     struct reader r = {header};
-    uint64_t rate;
-    int elements = read_start(&r, &rate);
+    struct head head;
+    int elements = read_start(&r, &head);
     if (!elements)
         return false;
 
