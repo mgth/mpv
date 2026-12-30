@@ -528,6 +528,11 @@ int init_audio_decoder(struct MPContext *mpctx, struct track *track)
     if (!track->stream)
         goto init_error;
 
+    // A source that only seeks within its cache (or because the user said so)
+    // is no more a file than one that does not seek.
+    track->stream->codec->live = track->demuxer &&
+        (!track->demuxer->seekable || track->demuxer->partially_seekable);
+
     track->dec = mp_decoder_wrapper_create(mpctx->filter_root, track->stream);
     if (!track->dec)
         goto init_error;
