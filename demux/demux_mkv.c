@@ -2245,6 +2245,14 @@ static int demux_mkv_open_audio(demuxer_t *demuxer, mkv_track_t *track)
         if (header.start != extradata)
             extradata = talloc_memdup(sh_a, header.start, header.len);
         extradata_len = header.len;
+        // The stream knows better than its container. If this one can not be
+        // read, the decoder refuses it.
+        int rate = opy_get_sample_rate(header);
+        if (rate && rate != sh_a->samplerate) {
+            MP_WARN(demuxer, "Track %u: the container states %d Hz, "
+                    "the stream %d Hz.\n", track->tnum, sh_a->samplerate, rate);
+            sh_a->samplerate = rate;
+        }
         // The elements of a stream are not loudspeaker channels: Channels is a
         // constant that says nothing, so state none.
         sh_a->channels = (struct mp_chmap){0};

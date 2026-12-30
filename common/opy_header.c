@@ -33,6 +33,10 @@ enum {
 // The highest level that a presentation may claim; a decoder refuses the others.
 #define MAX_LEVEL 3
 
+// The sample rates that a stream may have.
+#define MIN_RATE 8000
+#define MAX_RATE 192000
+
 // The rest of some data. Once a read has failed, all that follow fail too.
 struct reader {
     bstr left;
@@ -122,15 +126,17 @@ static struct block read_block(struct reader *r)
 }
 
 // Return the number of elements that a HEAD block states, 0 if it is not usable.
-static int read_head(bstr payload)
+// Set *rate to the sample rate that it states, whatever it is.
+static int read_head(bstr payload, uint64_t *rate)
 {
     struct reader r = {payload};
     bstr version = read_bytes(&r, 1);
     if (!version.len || version.start[0] != 1)
         return 0;
-    // tools, sample_rate, bit_depth, unit_size, block_size, step_size, total,
-    // largest_unit
-    for (int n = 0; n < 8; n++)
+    read_uv(&r);                // tools
+    *rate = read_uv(&r);
+    // bit_depth, unit_size, block_size, step_size, total, largest_unit
+    for (int n = 0; n < 6; n++)
         read_uv(&r);
     uint64_t elements = read_uv(&r);
     return r.failed || elements > 255 ? 0 : elements;
@@ -161,6 +167,25 @@ static bool read_presentation(bstr data, int elements, struct opy_presentation *
     return !r.failed;
 }
 
+// Read "OPY1" and the HEAD block, as read_head() does.
+static int read_start(struct reader *r, uint64_t *rate)
+{
+    if (!bstr_equals0(read_bytes(r, 4), "OPY1"))
+        return 0;
+    struct block head = read_block(r);
+    if (head.type != BLOCK_HEAD || !head.good)
+        return 0;
+    return read_head(head.payload, rate);
+}
+
+int opy_get_sample_rate(bstr header)
+{
+    uint64_t rate;
+    if (!read_start(&(struct reader){header}, &rate))
+        return 0;
+    return rate >= MIN_RATE && rate <= MAX_RATE ? rate : 0;
+}
+
 struct layout {
     bstr programme;     // the PROGRAMME block
     bstr payload;       // its payload
@@ -176,13 +201,8 @@ static bool read_header(void *talloc_ctx, bstr header, int index,
 {
     *l = (struct layout){0};
     struct reader r = {header};
-    if (!bstr_equals0(read_bytes(&r, 4), "OPY1"))
-        return false;
-
-    struct block head = read_block(&r);
-    if (head.type != BLOCK_HEAD || !head.good)
-        return false;
-    int elements = read_head(head.payload);
+    uint64_t rate;
+    int elements = read_start(&r, &rate);
     if (!elements)
         return false;
 

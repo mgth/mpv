@@ -129,6 +129,37 @@ static int count_payload(bstr payload)
     return num;
 }
 
+static void test_sample_rate(void)
+{
+    static const struct { const char *bytes; int len; int rate; } rates[] = {
+        {"\x80\xf7\x02", 3, 48000},
+        {"\xc4\xd8\x02", 3, 44100},
+        {"\xc0\x3e",     2, 8000},
+        {"\xbf\x3e",     2, 0},
+        {"\x80\xdc\x0b", 3, 192000},
+        {"\x81\xdc\x0b", 3, 0},
+        {"\x00",         1, 0},
+        {"\x80\xf7\x82\x80\x80\x80\x80\x80\x01", 9, 0},
+    };
+    for (int n = 0; n < MP_ARRAY_SIZE(rates); n++) {
+        bstr payload = {0};
+        add(&payload, head, 2);                             // version, tools
+        add(&payload, rates[n].bytes, rates[n].len);
+        add(&payload, head + 5, sizeof(head) - 1 - 5);      // the rest
+        bstr h = {0};
+        ADD(&h, "OPY1");
+        add_block(&h, 1, payload);
+        assert_int_equal(opy_get_sample_rate(h), rates[n].rate);
+        h.start[h.len - 1] ^= 1;
+        assert_int_equal(opy_get_sample_rate(h), 0);
+        h.start[h.len - 1] ^= 1;
+        for (size_t len = 0; len < h.len; len++)
+            assert_int_equal(opy_get_sample_rate(bstr_splice(h, 0, len)), 0);
+        talloc_free(h.start);
+        talloc_free(payload.start);
+    }
+}
+
 static void test_choice(void)
 {
     bstr items[] = {ITEM(FR), ITEM(EN), ITEM(DE)};
@@ -315,6 +346,7 @@ static void test_elements(void)
 
 int main(void)
 {
+    test_sample_rate();
     test_choice();
     test_lists();
     test_blocks();

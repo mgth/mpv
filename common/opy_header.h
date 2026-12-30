@@ -34,6 +34,10 @@ struct opy_presentation {
     bstr language;      // BCP 47 if the encoder did well, empty if not stated
 };
 
+// Return the sample rate of the stream, in Hz. Return 0 if its HEAD block is damaged or
+// not understood, or states a rate that a stream can not have.
+int opy_get_sample_rate(bstr header);
+
 // Set *list to the presentations of the stream, in its order: the first one is
 // the default one. Return how many there are. If there is none, too many of them,
 // or if the header is damaged or not understood, return 0 and set *list to NULL.
