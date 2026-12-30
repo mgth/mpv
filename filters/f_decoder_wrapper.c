@@ -473,7 +473,9 @@ static bool reinit_decoder(struct priv *p)
         {
             struct mp_decoder_list *ol =
                 talloc_zero(NULL, struct mp_decoder_list);
-            ad_orender.add_decoders(ol);
+            // Once: add_decoders() has an entry per codec, all tried in turn.
+            mp_add_decoder(ol, p->codec->codec, "orender",
+                           "Spatial audio via liborender (VBAP object rendering)");
             if (ol->num_entries) {
                 driver = &ad_orender;
                 list = ol;
