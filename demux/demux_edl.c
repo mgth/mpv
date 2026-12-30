@@ -566,8 +566,12 @@ static struct timeline_par *build_timeline(struct timeline *root,
             struct demuxer *s = tl->parts[n].source;
             if (!s)
                 continue;
-            if (!tl->track_layout ||
-                count_tracks(s) > count_tracks(tl->track_layout))
+            struct demuxer *best = tl->track_layout;
+            int more = best ? count_tracks(s) - count_tracks(best) : 1;
+            // As many tracks: the one with more languages in them.
+            if (!more)
+                more = demux_get_num_stream(s) - demux_get_num_stream(best);
+            if (more > 0)
                 tl->track_layout = s;
         }
     }
