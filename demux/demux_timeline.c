@@ -152,9 +152,11 @@ static void associate_streams(struct demuxer *demuxer,
     // Matching by demuxer ID is supposedly useful and preferable for ordered
     // chapters, so it comes first, for all streams. Several streams may have the
     // same ID, if one Matroska track holds several languages. Such a stream takes
-    // the one with its language first, and never one with another language.
+    // the one with its language first, and never one with another language. It
+    // also takes one with its language and another ID, before a stream that
+    // states no language gets that one for its ID.
     // By default pick the first matching stream that is left.
-    enum { ID_AND_LANG, ID_AND_MATCH, ID, LANG, MATCH, TYPE, NUM_PASSES };
+    enum { ID_AND_LANG, ID_AND_MATCH, LANG, MATCH, ID, TYPE, NUM_PASSES };
     for (int pass = 0; pass < NUM_PASSES; pass++) {
         for (int n = 0; n < num_streams; n++) {
             struct sh_stream *sh = demux_get_stream(seg->d, n);
@@ -165,7 +167,7 @@ static void associate_streams(struct demuxer *demuxer,
                 if (other || sh->type != vs->sh->type ||
                     target_stream_used(seg, vs))
                     continue;
-                if (pass <= ID && !same_id(sh, vs->sh))
+                if ((pass <= ID_AND_MATCH || pass == ID) && !same_id(sh, vs->sh))
                     continue;
                 if ((pass == ID_AND_LANG || pass == LANG) &&
                     !same_lang(sh, vs->sh))
