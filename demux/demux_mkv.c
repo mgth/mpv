@@ -233,6 +233,10 @@ typedef struct mkv_demuxer {
 
     int64_t skip_to_timecode;
     int64_t long_blocks_from;   // the same for tracks with long_blocks
+
+    // Numbers of the tracks for which the cues state a CodecState.
+    int *cue_states;
+    int num_cue_states;
     int v_skip_to_keyframe, a_skip_to_keyframe;
     int a_skip_preroll;
     int subtitle_preroll;
@@ -1033,6 +1037,17 @@ static void parse_trackentry(struct demuxer *demuxer,
     mkv_d->tracks[mkv_d->num_tracks++] = track;
 }
 
+// The cues may come before the tracks, or after them.
+static void apply_cue_states(mkv_demuxer_t *mkv_d)
+{
+    for (int i = 0; i < mkv_d->num_cue_states; i++) {
+        for (int n = 0; n < mkv_d->num_tracks; n++) {
+            if (mkv_d->tracks[n]->tnum == mkv_d->cue_states[i])
+                mkv_d->tracks[n]->codec_state = true;
+        }
+    }
+}
+
 static int demux_mkv_read_tracks(demuxer_t *demuxer)
 {
     mkv_demuxer_t *mkv_d = (mkv_demuxer_t *) demuxer->priv;
@@ -1052,6 +1067,7 @@ static int demux_mkv_read_tracks(demuxer_t *demuxer)
         parse_trackentry(demuxer, &tracks.track_entry[i]);
     }
     talloc_free(parse_ctx.talloc_ctx);
+    apply_cue_states(mkv_d);
     return 0;
 }
 
@@ -1113,12 +1129,13 @@ static int demux_mkv_read_cues(demuxer_t *demuxer)
         struct ebml_cue_point *cuepoint = &cues.cue_point[i];
         for (int c = 0; c < cuepoint->n_cue_track_positions; c++) {
             struct ebml_cue_track_positions *pos = &cuepoint->cue_track_positions[c];
-            for (int n = 0; pos->cue_codec_state && n < mkv_d->num_tracks; n++) {
-                if (mkv_d->tracks[n]->tnum == pos->cue_track)
-                    mkv_d->tracks[n]->codec_state = true;
+            if (pos->cue_codec_state) {
+                MP_TARRAY_APPEND(mkv_d, mkv_d->cue_states, mkv_d->num_cue_states,
+                                 pos->cue_track);
             }
         }
     }
+    apply_cue_states(mkv_d);
 
     for (int i = 0; i < cues.n_cue_point; i++) {
         struct ebml_cue_point *cuepoint = &cues.cue_point[i];
@@ -3209,9 +3226,6 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
     struct sh_stream *stream = track->stream;
     bool use_this_block = tc >= mkv_d->skip_to_timecode;
 
-    if (block_info->codec_state)
-        track->codec_state = true;
-
     if (!track_is_selected(track))
         return 0;
 
@@ -3525,6 +3539,9 @@ static int read_next_block_into_queue(demuxer_t *demuxer)
     MP_ASSERT_UNREACHABLE();
 
 add_block:
+    // Whoever reads this block, and whether it is played or not.
+    if (block.codec_state)
+        block.track->codec_state = true;
     index_block(demuxer, &block);
     MP_TARRAY_APPEND(mkv_d, mkv_d->blocks, mkv_d->num_blocks, block);
     return 1;
@@ -3610,8 +3627,6 @@ static int create_index_until(struct demuxer *demuxer, int64_t timecode)
             if (res < 0)
                 break;
             if (res > 0) {
-                if (block.codec_state)
-                    block.track->codec_state = true;
                 free_block(&block);
             }
             index = get_highest_index_entry(demuxer);
