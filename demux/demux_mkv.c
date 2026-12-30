@@ -2006,6 +2006,7 @@ static void add_presentations(demuxer_t *demuxer, mkv_track_t *track,
             init_track(demuxer, track, cur);
             *cur->codec = *sh->codec;
             cur->seek_preroll = sh->seek_preroll;
+            cur->pts_error = sh->pts_error;
             cur->default_track = false;
             cur->ff_index = sh->ff_index;
         }
@@ -2331,6 +2332,8 @@ static int demux_mkv_open_audio(demuxer_t *demuxer, mkv_track_t *track)
         sh->seek_preroll = track->seek_preroll;
 
     if (strcmp(codec, "opy") == 0) {
+        // Units may be shorter than what a timestamp can tell apart.
+        sh->pts_error = sh_a->native_tb_num / (double)sh_a->native_tb_den;
         add_presentations(demuxer, track, sh);
     } else {
         demux_add_sh_stream(demuxer, sh);

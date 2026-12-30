@@ -3623,6 +3623,8 @@ static struct demux_packet *find_seek_target(struct demux_queue *queue,
                                              double pts, int flags)
 {
     pts -= queue->ds->sh->seek_preroll;
+    if (flags & SEEK_HR)
+        pts -= queue->ds->sh->pts_error;
 
     struct demux_packet *start = search_index(queue, pts);
     if (!start)

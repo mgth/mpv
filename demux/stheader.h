@@ -59,6 +59,9 @@ struct sh_stream {
     bool missing_timestamps;
 
     double seek_preroll;
+    // Exact seeks only: by how much a packet that plays at some time may have a
+    // timestamp that is too late, or the same as the one before it.
+    double pts_error;
 
     // stream is a picture (such as album art)
     struct demux_packet *attached_picture;
