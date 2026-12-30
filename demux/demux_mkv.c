@@ -138,6 +138,8 @@ typedef struct mkv_track {
     // exact length: a seek must return the block that began before its target
     // (see block_reaches_target()).
     bool long_blocks;
+    // A block with a CodecState was met, or the cues state one.
+    bool codec_state;
     // The blocks can not be decoded from some point on: drop them all.
     bool unusable;
 
@@ -1105,6 +1107,17 @@ static int demux_mkv_read_cues(demuxer_t *demuxer)
     struct ebml_parse_ctx parse_ctx = {demuxer->log};
     if (ebml_read_element(s, &parse_ctx, &cues, &ebml_cues_desc) < 0)
         return -1;
+
+    for (int i = 0; i < cues.n_cue_point; i++) {
+        struct ebml_cue_point *cuepoint = &cues.cue_point[i];
+        for (int c = 0; c < cuepoint->n_cue_track_positions; c++) {
+            struct ebml_cue_track_positions *pos = &cuepoint->cue_track_positions[c];
+            for (int n = 0; pos->cue_codec_state && n < mkv_d->num_tracks; n++) {
+                if (mkv_d->tracks[n]->tnum == pos->cue_track)
+                    mkv_d->tracks[n]->codec_state = true;
+            }
+        }
+    }
 
     for (int i = 0; i < cues.n_cue_point; i++) {
         struct ebml_cue_point *cuepoint = &cues.cue_point[i];
@@ -3194,13 +3207,16 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
     struct sh_stream *stream = track->stream;
     bool use_this_block = tc >= mkv_d->skip_to_timecode;
 
+    if (block_info->codec_state)
+        track->codec_state = true;
+
     if (!track_is_selected(track))
         return 0;
 
-    if (track->long_blocks && block_info->codec_state && !track->unusable) {
+    if (track->long_blocks && track->codec_state && !track->unusable) {
         // The blocks from here on need the new state, wherever a seek goes.
         MP_ERR(demuxer, "Track %u: CodecState is not supported with '%s'; "
-               "the track stops here.\n", track->tnum, track->codec_id);
+               "nothing more of the track plays.\n", track->tnum, track->codec_id);
         track->unusable = true;
     }
     if (track->unusable)
@@ -3592,6 +3608,8 @@ static int create_index_until(struct demuxer *demuxer, int64_t timecode)
             if (res < 0)
                 break;
             if (res > 0) {
+                if (block.codec_state)
+                    block.track->codec_state = true;
                 free_block(&block);
             }
             index = get_highest_index_entry(demuxer);

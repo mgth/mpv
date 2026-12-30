@@ -189,6 +189,7 @@ elements_matroska = (
                     "CueClusterPosition, f1, uint",
                     "CueRelativePosition, f0, uint",
                     "CueDuration, b2, uint",
+                    "CueCodecState, ea, uint",
                 ),
             ),
         ),
