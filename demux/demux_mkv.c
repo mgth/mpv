@@ -139,8 +139,10 @@ typedef struct mkv_track {
     // (see block_reaches_target()).
     bool long_blocks;
     int64_t long_block_span;    // none lasts longer (nanoseconds); 0: unknown
-    // A block with a CodecState was met, or the cues state one.
+    // The first block known to have a CodecState, by its position in the file:
+    // the track plays as far as that. 0 if the cues state one.
     bool codec_state;
+    int64_t codec_state_pos;
     // The blocks can not be decoded from some point on: drop them all.
     bool unusable;
 
@@ -1037,13 +1039,20 @@ static void parse_trackentry(struct demuxer *demuxer,
     mkv_d->tracks[mkv_d->num_tracks++] = track;
 }
 
+static void note_codec_state(mkv_track_t *track, int64_t pos)
+{
+    if (!track->codec_state || pos < track->codec_state_pos)
+        track->codec_state_pos = pos;
+    track->codec_state = true;
+}
+
 // The cues may come before the tracks, or after them.
 static void apply_cue_states(mkv_demuxer_t *mkv_d)
 {
     for (int i = 0; i < mkv_d->num_cue_states; i++) {
         for (int n = 0; n < mkv_d->num_tracks; n++) {
             if (mkv_d->tracks[n]->tnum == mkv_d->cue_states[i])
-                mkv_d->tracks[n]->codec_state = true;
+                note_codec_state(mkv_d->tracks[n], 0);
         }
     }
 }
@@ -3229,7 +3238,9 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
     if (!track_is_selected(track))
         return 0;
 
-    if (track->long_blocks && track->codec_state && !track->unusable) {
+    if (track->long_blocks && !track->unusable && track->codec_state &&
+        block_info->filepos >= track->codec_state_pos)
+    {
         // The blocks from here on need the new state, wherever a seek goes.
         MP_ERR(demuxer, "Track %u: CodecState is not supported with '%s'; "
                "nothing more of the track plays.\n", track->tnum, track->codec_id);
@@ -3541,7 +3552,7 @@ static int read_next_block_into_queue(demuxer_t *demuxer)
 add_block:
     // Whoever reads this block, and whether it is played or not.
     if (block.codec_state)
-        block.track->codec_state = true;
+        note_codec_state(block.track, block.filepos);
     index_block(demuxer, &block);
     MP_TARRAY_APPEND(mkv_d, mkv_d->blocks, mkv_d->num_blocks, block);
     return 1;
