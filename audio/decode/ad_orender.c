@@ -898,7 +898,13 @@ static bool find_held_end(struct mp_filter *da, struct priv *p)
         /* If the next one starts before this one even does, there is nothing
          * right to do: what it overlaps has been played. place_unit() warns. */
         if (overlap > 0 && next >= p->unit_pts - p->pts_tolerance) {
-            if (!follows_on(p, next)) {
+            /* What is still to come of this unit moves both ends that
+             * follows_on() looks at. Where the next one is past the reach of the
+             * first of them, that may bring it within. */
+            bool short_of = p->unit_open &&
+                next > p->block_end + p->pts_tolerance &&
+                p->units_end - next <= p->pts_drift;
+            if (!follows_on(p, next) && !short_of) {
                 MP_VERBOSE(da, "overlap at %f\n", next);
                 size -= MPMIN(overlap, size);
                 p->units_end = next;
