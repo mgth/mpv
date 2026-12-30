@@ -2683,6 +2683,13 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
         only_cue = only_cue < 0 && elem->id == MATROSKA_ID_CUES;
     }
 
+    // The cues may state a CodecState, which counts from the first packet on.
+    for (int n = 0; n < mkv_d->num_tracks; n++) {
+        if (mkv_d->tracks[n]->codec_id &&
+            strcmp(mkv_d->tracks[n]->codec_id, "A_OPY1") == 0)
+            only_cue = 0;
+    }
+
     // If there's only 1 needed element, and it's the cues, defer reading.
     if (only_cue == 1) {
         // Read cues when they are needed, to avoid seeking on opening.
