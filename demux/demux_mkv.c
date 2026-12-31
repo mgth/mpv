@@ -1584,6 +1584,16 @@ static int read_deferred_element(struct demuxer *demuxer,
     return read_header_element(demuxer, elem->id, elem->pos);
 }
 
+static bool has_opy_track(struct mkv_demuxer *mkv_d)
+{
+    for (int n = 0; n < mkv_d->num_tracks; n++) {
+        const char *codec_id = mkv_d->tracks[n]->codec_id;
+        if (codec_id && strcmp(codec_id, "A_OPY1") == 0)
+            return true;
+    }
+    return false;
+}
+
 static void read_deferred_cues(demuxer_t *demuxer)
 {
     mkv_demuxer_t *mkv_d = demuxer->priv;
@@ -2684,11 +2694,8 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
     }
 
     // The cues may state a CodecState, which counts from the first packet on.
-    for (int n = 0; n < mkv_d->num_tracks; n++) {
-        if (mkv_d->tracks[n]->codec_id &&
-            strcmp(mkv_d->tracks[n]->codec_id, "A_OPY1") == 0)
-            only_cue = 0;
-    }
+    if (has_opy_track(mkv_d))
+        only_cue = 0;
 
     // If there's only 1 needed element, and it's the cues, defer reading.
     if (only_cue == 1) {
@@ -2710,7 +2717,9 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
             if (!lowest)
                 break;
 
-            if (read_deferred_element(demuxer, lowest) < 0)
+            // OPY plays without an index too, and no other demuxer takes over.
+            bool optional = lowest->id == MATROSKA_ID_CUES && has_opy_track(mkv_d);
+            if (read_deferred_element(demuxer, lowest) < 0 && !optional)
                 return -1;
         }
     }
