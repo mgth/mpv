@@ -306,6 +306,8 @@ int demux_get_num_stream(struct demuxer *demuxer);
 
 struct sh_stream *demux_alloc_sh_stream(enum stream_type type);
 void demux_add_sh_stream(struct demuxer *demuxer, struct sh_stream *sh);
+void demux_raise_pts_error(struct demuxer *demuxer, struct sh_stream *sh,
+                           double pts_error);
 
 struct mp_cancel;
 struct demuxer *demux_open_url(const char *url,

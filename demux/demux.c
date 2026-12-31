@@ -1041,6 +1041,17 @@ void demux_add_sh_stream(struct demuxer *demuxer, struct sh_stream *sh)
     mp_mutex_unlock(&in->lock);
 }
 
+// For demuxer implementations only. The stream may be in use already.
+void demux_raise_pts_error(struct demuxer *demuxer, struct sh_stream *sh,
+                           double pts_error)
+{
+    struct demux_internal *in = demuxer->in;
+    mp_assert(demuxer == in->d_thread);
+    mp_mutex_lock(&in->lock);
+    sh->pts_error = MPMAX(sh->pts_error, pts_error);
+    mp_mutex_unlock(&in->lock);
+}
+
 // Return a stream with the given index. Since streams can only be added during
 // the lifetime of the demuxer, it is guaranteed that an index within the valid
 // range [0, demux_get_num_stream()) always returns a valid sh_stream pointer,

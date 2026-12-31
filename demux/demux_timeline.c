@@ -184,8 +184,10 @@ static void associate_streams(struct demuxer *demuxer,
                 other = vs;
             }
 
-            if (other)
+            if (other) {
                 seg->stream_map[n] = other;
+                demux_raise_pts_error(demuxer, other->sh, sh->pts_error);
+            }
         }
     }
 
@@ -635,7 +637,6 @@ static bool add_tl(struct demuxer *demuxer, struct timeline_par *tl)
             new = demux_alloc_sh_stream(sh->type);
             apply_meta(new, sh);
             new->codec = sh->codec;
-            new->pts_error = sh->pts_error;
             struct sh_stream *tsh = find_matching_meta(tl, n);
             if (tsh)
                 apply_meta(new, tsh);
