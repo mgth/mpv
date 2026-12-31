@@ -473,7 +473,9 @@ static void d_seek(struct demuxer *demuxer, double seek_pts, int flags)
     struct priv *p = demuxer->priv;
 
     seek_pts = seek_pts * ((flags & SEEK_FACTOR) ? p->duration : 1);
-    flags &= SEEK_FORWARD | SEEK_HR;
+    flags &= SEEK_FORWARD | SEEK_HR | SEEK_UNTRIMMED;
+    if (!(flags & SEEK_HR))
+        flags |= SEEK_UNTRIMMED; // switch_segment() adds SEEK_HR
 
     // The intention is to seek audio streams to the same target as video
     // streams if they are separate streams. Video streams usually have more
@@ -513,7 +515,7 @@ static void d_seek(struct demuxer *demuxer, double seek_pts, int flags)
             MP_VERBOSE(demuxer, "adjust seek target from %f to %f\n", seek_pts,
                        master->next->pts);
             seek_pts = master->next->pts;
-            flags &= ~(unsigned)SEEK_FORWARD;
+            flags &= ~(unsigned)(SEEK_FORWARD | SEEK_UNTRIMMED);
         }
     }
 

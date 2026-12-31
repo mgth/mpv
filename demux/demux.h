@@ -97,6 +97,8 @@ struct demux_opts {
 #define SEEK_HR       (1 << 5)      // hr-seek (this is a weak hint only)
 #define SEEK_BLOCK    (1 << 6)      // upon successfully queued seek, block readers
                                     // (simplifies syncing multiple reader threads)
+#define SEEK_UNTRIMMED (1 << 7)     // even with SEEK_HR, nothing cuts what comes
+                                    // before the target
 
 // Strictness of the demuxer open format check.
 // demux.c will try by default: NORMAL, UNSAFE (in this order)

@@ -3803,7 +3803,8 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
 
     // Whether something cuts what a long block plays before the target: the
     // player if the seek is exact, or else the start of the picture.
-    bool trimmed = (flags & SEEK_HR) || st_active[STREAM_VIDEO];
+    bool trimmed = st_active[STREAM_VIDEO] ||
+                   ((flags & SEEK_HR) && !(flags & SEEK_UNTRIMMED));
 
     mkv_d->subtitle_preroll = NUM_SUB_PREROLL_PACKETS;
     int preroll_opt = mkv_d->opts->subtitle_preroll;
