@@ -916,6 +916,7 @@ static void demux_mkv_free_trackentry(mkv_track_t *track)
 }
 
 static void parse_trackentry(struct demuxer *demuxer,
+                             struct ebml_parse_ctx *ctx,
                              struct ebml_track_entry *entry)
 {
     mkv_demuxer_t *mkv_d = (mkv_demuxer_t *) demuxer->priv;
@@ -1031,8 +1032,12 @@ static void parse_trackentry(struct demuxer *demuxer,
         track->seek_preroll = entry->seek_pre_roll / 1e9;
     if (entry->n_track_timecode_scale)
         track->scaled_timestamps = entry->track_timecode_scale != 1.0;
-    track->ambiguous = entry->n_track_number > 1 || entry->n_codec_id > 1 ||
-                       entry->n_codec_private > 1 || entry->n_track_timecode_scale > 1;
+    for (int i = 0; i < ctx->num_repeated; i++) {
+        int *n = ctx->repeated[i];
+        track->ambiguous |= n == &entry->n_track_number || n == &entry->n_codec_id ||
+                            n == &entry->n_codec_private ||
+                            n == &entry->n_track_timecode_scale;
+    }
 
     if (entry->n_block_addition_mapping) {
         parse_block_addition_mapping(demuxer, track,
@@ -1077,7 +1082,7 @@ static int demux_mkv_read_tracks(demuxer_t *demuxer)
                                       tracks.n_track_entry);
     for (int i = 0; i < tracks.n_track_entry; i++) {
         MP_DBG(demuxer, "| + a track...\n");
-        parse_trackentry(demuxer, &tracks.track_entry[i]);
+        parse_trackentry(demuxer, &parse_ctx, &tracks.track_entry[i]);
     }
     talloc_free(parse_ctx.talloc_ctx);
     apply_cue_states(mkv_d);
@@ -1152,7 +1157,7 @@ static int demux_mkv_read_cues(demuxer_t *demuxer)
 
     for (int i = 0; i < cues.n_cue_point; i++) {
         struct ebml_cue_point *cuepoint = &cues.cue_point[i];
-        if (!cuepoint->n_cue_time || !cuepoint->n_cue_track_positions) {
+        if (cuepoint->n_cue_time != 1 || !cuepoint->n_cue_track_positions) {
             MP_WARN(demuxer, "Malformed CuePoint element\n");
             goto done;
         }
@@ -1521,7 +1526,7 @@ static int demux_mkv_read_seekhead(demuxer_t *demuxer)
     }
     for (int i = 0; i < seekhead.n_seek; i++) {
         struct ebml_seek *seek = &seekhead.seek[i];
-        if (!seek->n_seek_id || !seek->n_seek_position) {
+        if (seek->n_seek_id != 1 || seek->n_seek_position != 1) {
             MP_WARN(demuxer, "Invalid SeekHead entry\n");
             continue;
         }
