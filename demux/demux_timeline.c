@@ -111,6 +111,11 @@ static bool same_id(struct sh_stream *a, struct sh_stream *b)
            a->demuxer_id == b->demuxer_id;
 }
 
+static bool is_opy(struct sh_stream *sh)
+{
+    return sh->codec->codec && strcmp(sh->codec->codec, "opy") == 0;
+}
+
 // The same, region included, however it is written ("fr", "fra").
 static bool same_lang(struct sh_stream *a, struct sh_stream *b)
 {
@@ -179,8 +184,7 @@ static void associate_streams(struct demuxer *demuxer,
                     !match_lang(sh, vs->sh))
                     continue;
                 if ((pass == LANG || pass == MATCH) &&
-                    sh->codec->presentation <= 0 &&
-                    vs->sh->codec->presentation <= 0)
+                    !is_opy(sh) && !is_opy(vs->sh))
                     continue;
                 if (other_lang(sh, vs->sh))
                     continue;
