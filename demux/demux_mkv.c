@@ -1138,6 +1138,11 @@ static int demux_mkv_read_cues(demuxer_t *demuxer)
     }
 
     MP_VERBOSE(demuxer, "Parsing cues...\n");
+    // A wrong position may lead to those of another segment.
+    int64_t start = stream_tell(s);
+    bool ours = start >= mkv_d->segment_start &&
+                (mkv_d->segment_end <= 0 || start < mkv_d->segment_end);
+
     struct ebml_cues cues = {0};
     struct ebml_parse_ctx parse_ctx = {demuxer->log};
     if (ebml_read_element(s, &parse_ctx, &cues, &ebml_cues_desc) < 0)
@@ -1147,7 +1152,7 @@ static int demux_mkv_read_cues(demuxer_t *demuxer)
         struct ebml_cue_point *cuepoint = &cues.cue_point[i];
         for (int c = 0; c < cuepoint->n_cue_track_positions; c++) {
             struct ebml_cue_track_positions *pos = &cuepoint->cue_track_positions[c];
-            if (pos->cue_codec_state) {
+            if (pos->cue_codec_state && ours) {
                 MP_TARRAY_APPEND(mkv_d, mkv_d->cue_states, mkv_d->num_cue_states,
                                  pos->cue_track);
             }
