@@ -2721,6 +2721,7 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
     } else {
         // Read them by ascending position to reduce unneeded seeks.
         // O(n^2) because the number of elements is very low.
+        bool bad_cues = false;
         while (1) {
             struct header_elem *lowest = NULL;
             for (int n = 0; n < mkv_d->num_headers; n++) {
@@ -2734,11 +2735,16 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
             if (!lowest)
                 break;
 
-            // OPY plays without an index too, and no other demuxer takes over.
-            bool optional = lowest->id == MATROSKA_ID_CUES && has_opy_track(mkv_d);
-            if (read_deferred_element(demuxer, lowest) < 0 && !optional)
-                return -1;
+            if (read_deferred_element(demuxer, lowest) < 0) {
+                if (lowest->id != MATROSKA_ID_CUES)
+                    return -1;
+                bad_cues = true;
+            }
         }
+        // OPY plays without an index too, and no other demuxer takes over. (The
+        // tracks may come after the cues.)
+        if (bad_cues && !has_opy_track(mkv_d))
+            return -1;
     }
 
     if (!stream_seek(s, start_pos)) {
