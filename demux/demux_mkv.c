@@ -2280,6 +2280,7 @@ static int demux_mkv_open_audio(demuxer_t *demuxer, mkv_track_t *track)
         // ATRAC1 uses a constant frame size.
         sh_a->block_align = sh_a->channels.num * 212;
     } else if (!strcmp(codec, "opy")) {
+        mkv_demuxer_t *mkv_d = demuxer->priv;
         if (track->scaled_timestamps) {
             MP_ERR(demuxer, "Track %u: TrackTimestampScale is not supported "
                    "with '%s'.\n", track->tnum, track->codec_id);
@@ -2305,7 +2306,8 @@ static int demux_mkv_open_audio(demuxer_t *demuxer, mkv_track_t *track)
                         format.sample_rate);
                 sh_a->samplerate = format.sample_rate;
             }
-            track->long_block_span =
+            // (One tick more, for what rounding does to the timestamps.)
+            track->long_block_span = mkv_d->tc_scale +
                 llrint(format.unit_size * 1e9 / format.sample_rate);
         }
         // The elements of a stream are not loudspeaker channels: Channels is a
@@ -2315,7 +2317,6 @@ static int demux_mkv_open_audio(demuxer_t *demuxer, mkv_track_t *track)
         track->codec_delay = 0;
         track->long_blocks = true;
         // The decoder tells rounded timestamps from real gaps with this.
-        mkv_demuxer_t *mkv_d = demuxer->priv;
         sh_a->native_tb_num = MPCLAMP(mkv_d->tc_scale, 1, INT_MAX);
         sh_a->native_tb_den = 1000000000;
     }
