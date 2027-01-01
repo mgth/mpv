@@ -382,6 +382,10 @@ static void ebml_parse_element(struct ebml_parse_ctx *ctx, void *target,
     }
 
     for (int i = 0; i < type->field_count; i++) {
+        if (num_elems[i] > 1 && !type->fields[i].multiple) {
+            MP_TARRAY_APPEND(ctx->talloc_ctx, ctx->repeated, ctx->num_repeated,
+                             (int *)(s + type->fields[i].count_offset));
+        }
         if (num_elems[i] && type->fields[i].multiple) {
             char *ptr = s + type->fields[i].offset;
             switch (type->fields[i].desc->type) {

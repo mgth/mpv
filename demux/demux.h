@@ -97,6 +97,10 @@ struct demux_opts {
 #define SEEK_HR       (1 << 5)      // hr-seek (this is a weak hint only)
 #define SEEK_BLOCK    (1 << 6)      // upon successfully queued seek, block readers
                                     // (simplifies syncing multiple reader threads)
+#define SEEK_UNTRIMMED (1 << 7)     // even with SEEK_HR, nothing cuts what comes
+                                    // before the target
+#define SEEK_LAST_BLOCK (1 << 8)    // start at the block that plays at the
+                                    // target: set for demuxers by SEEK_SATAN
 
 // Strictness of the demuxer open format check.
 // demux.c will try by default: NORMAL, UNSAFE (in this order)
@@ -306,6 +310,8 @@ int demux_get_num_stream(struct demuxer *demuxer);
 
 struct sh_stream *demux_alloc_sh_stream(enum stream_type type);
 void demux_add_sh_stream(struct demuxer *demuxer, struct sh_stream *sh);
+void demux_raise_pts_error(struct demuxer *demuxer, struct sh_stream *sh,
+                           double pts_error);
 
 struct mp_cancel;
 struct demuxer *demux_open_url(const char *url,

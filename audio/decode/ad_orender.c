@@ -56,6 +56,7 @@
 #include "audio/decode/ad_orender.h"
 #include "common/orender_abi.h"
 #include "common/orender_dl.h"
+#include "common/opy_header.h"
 
 /* The option struct lives in ad_orender.h (shared with the liborender runtime
  * loader, which needs the library path before any decoder exists). */
@@ -108,6 +109,22 @@ enum { PATH_NONE = -1, PATH_HOST = 0, PATH_SPATIAL = 1 };
 /* Output scratch: frames per packet it starts sized for, and how many times a
  * short one is grown and the packet retried before it is dropped. */
 enum { SCRATCH_FRAMES = 4096, SCRATCH_RETRIES = 4 };
+
+/* The same number of retries for OPY, whose units may hold
+ * 960000 samples, and two of them may come at once. */
+enum { SCRATCH_RETRIES_LONG = 9 };
+
+/* Samples handed on at once out of a long unit. */
+enum { SLICE_FRAMES = 4096 };
+
+/* What a packet without any bytes points to. */
+static const uint8_t no_data[1];
+
+/* The least a timestamp may be off without meaning a gap: several roundings to
+ * 1 ms in a row (the Matroska binding of OPY). */
+#define LONG_UNIT_TOLERANCE 0.002
+/* How far from the timestamps the end of a unit, counted in samples, may get. */
+#define LONG_UNIT_DRIFT 0.020
 
 /* The least time between two reports of packets the engine failed on. */
 #define ENGINE_ERROR_INTERVAL_NS MP_TIME_S_TO_NS(1)
@@ -164,6 +181,8 @@ struct priv {
      * packet still does not fit at the widest layout, and kept, so a stream
      * with longer packets costs one retry once, not one per packet. */
     int scratch_frames;
+    float *scratch;
+    struct mp_aframe_pool *pool;    // for the frames handed on
     /* The engine follows the user's decode_thread option (ABI minor >= 11):
      * a packet's audio may come back a few calls after the packet, stamped
      * with its own timestamp, and what the engine still holds at end of
@@ -174,18 +193,49 @@ struct priv {
     bool look_ahead_live;
     bool draining;              // EOF seen: draining the engine before passing it on
     struct mp_frame eof_frame;  // the EOF held back while draining
+    bool end_told;              // the last thing the engine was given is an empty
+                                // packet at the end, and it has given nothing since
     bool source_spatial;        // container/bridge identified object content
     bool source_classified;     // first decoded presentation has been inspected
     bool force_host;            // engine unusable (no layout / create failed): always native
-    /* IAMF: the engine's bridge needs the IA sequence's descriptor OBUs
-     * before any temporal unit, and Matroska/ISO-BMFF carry them out of band
-     * (CodecPrivate / iacb), so they are fed in ahead of the first packet and
-     * again after every engine reset. IAMF has no native decoder in mpv: it
-     * never goes to host mode. */
-    bool iamf;
-    const uint8_t *iamf_config;
-    size_t iamf_config_len;
-    bool iamf_config_pending;
+    bool gave_up;               // the same without a native decoder: the EOF is out
+    /* IAMF and OPY: the engine's bridge needs the start of the
+     * stream (the IA sequence's descriptor OBUs; the header and the programme)
+     * before any unit, and the containers carry it out of band (CodecPrivate /
+     * iacb), so it is fed in ahead of the first packet and again after every
+     * engine reset. Neither has a native decoder in mpv: they never go to
+     * host mode. */
+    bool engine_only;
+    const uint8_t *header;
+    size_t header_len;
+    bool header_pending;
+    /* OPY: a packet is a unit, which states its own number of
+     * samples and lasts a second as a rule. The bridge gives it in pieces, each
+     * rendered when it is asked for, so that a live change of the renderer is
+     * heard after a piece and not after a unit. A bridge that knows nothing of
+     * this gives the whole unit as one piece.
+     *
+     * The time of a unit is where the one before it ends, unless the container's
+     * timestamp is further from that than its rounding explains: a gap, played as
+     * silence, or an overlap, where the new unit prevails. */
+    bool long_units;
+    double pts_tolerance;       // seconds
+    double pts_drift;           // seconds
+    double units_end;           // where the last unit ends (MP_NOPTS_VALUE: none yet)
+    double block_end;           // the same, from its own timestamp in the container
+    bool unit_open;             // the engine may have more of the current unit
+    double unit_block;          // its timestamp in the container
+    double unit_pts;            // where it plays
+    int64_t unit_frames;        // samples of it received
+    bool unit_cut;              // the next one has started: what comes is dropped
+    bool next_known;            // next_block is that of the packet after it
+    double next_block;          // MP_NOPTS_VALUE: none, or no timestamp
+    struct mp_aframe *held;     // the piece being handed on
+    bool held_waits;            // until it is known whether the unit goes on
+    bool held_ends;             // held_end is known
+    int held_end;               // samples of it to hand on
+    int held_pos;               // samples of it already handed on
+    int64_t silence;            // samples of silence to play before it
     int host_decoder_idx;       // HOST_DEC_LAVC (PCM) or HOST_DEC_SPDIF (passthrough)
     struct mp_decoder *native;  // lazily-created native child decoder for host mode
     int active_path;            // PATH_* of the last packet, for clean transitions
@@ -320,6 +370,8 @@ static const char *profile_base(const char *codec, bool has_objects)
 {
     if (strcmp(codec, "iamf") == 0)
         return "IAMF";
+    if (strcmp(codec, "opy") == 0)
+        return "OPY";
     if (strcmp(codec, "truehd") == 0)
         return has_objects ? "Dolby TrueHD + Dolby Atmos" : "Dolby TrueHD";
     if (strcmp(codec, "eac3") == 0)
@@ -466,7 +518,11 @@ static bool build_chmap(struct priv *p)
  * to its own audio output. */
 static void no_output_chmap(struct mp_filter *da, struct priv *p)
 {
-    if (p->layout_channels > MP_NUM_CHANNELS) {
+    if (p->engine_only) {
+        MP_ERR(da, "the speaker layout has %u channels, and mpv plays 1 to %d "
+                   "(check it in your omniphony config)\n",
+               p->layout_channels, MP_NUM_CHANNELS);
+    } else if (p->layout_channels > MP_NUM_CHANNELS) {
         MP_ERR(da, "the speaker layout has %u channels and mpv carries at most "
                    "%d: decoding natively instead, without spatial rendering "
                    "(play a layout this wide with the standalone orender "
@@ -477,6 +533,27 @@ static void no_output_chmap(struct mp_filter *da, struct priv *p)
                     "omniphony config)\n");
     }
     p->force_host = true;
+}
+
+/* No layout to play on, and no native decoder for this codec: the track ends
+ * here, until a seek. Its packets are still taken, or they would fill the
+ * demuxer's queue, which the other tracks need. */
+static void give_up(struct mp_filter *da, struct priv *p)
+{
+    if (!p->gave_up) {
+        if (!mp_pin_in_needs_data(da->ppins[1]))
+            return;
+        MP_ERR(da, "nothing else decodes '%s': the track stops here\n",
+               p->codec->codec);
+        p->gave_up = true;
+        mp_pin_in_write(da->ppins[1], MP_EOF_FRAME);
+    }
+    if (mp_pin_out_request_data(da->ppins[0])) {
+        struct mp_frame frame = mp_pin_out_read(da->ppins[0]);
+        if (frame.type != MP_FRAME_EOF)
+            mp_filter_internal_mark_progress(da);
+        mp_frame_unref(&frame);
+    }
 }
 
 /* Try each entry in `sel` with `fns->create`, stopping at the first success. */
@@ -642,28 +719,92 @@ static void report_engine_errors(struct mp_filter *da, struct priv *p, bool flus
     p->engine_error_report_ns = now + ENGINE_ERROR_INTERVAL_NS;
 }
 
-/* One call into the engine: the packet when there is one, else a drain call
- * at end of stream, for what its decode thread still holds. */
+/* One call into the engine: the packet when there is one, else a drain call,
+ * for what its decode thread still holds. */
 static int engine_call(struct priv *p, struct demux_packet *mpkt, int64_t pts_us,
                        float *samples, size_t capacity, uintptr_t *n_frames,
                        uint32_t *n_ch, int64_t *out_pts_us)
 {
     if (mpkt) {
-        if (p->iamf_config_pending) {
-            /* Descriptors only: they configure the decoder and produce no
-             * audio, so whatever this call reports is overwritten below. */
-            int ret = p->dl->process(p->renderer, p->iamf_config,
-                                     p->iamf_config_len, INT64_MIN, samples,
+        if (p->header_pending) {
+            /* It configures the decoder and produces no audio, so whatever
+             * this call reports is overwritten below. */
+            int ret = p->dl->process(p->renderer, p->header,
+                                     p->header_len, INT64_MIN, samples,
                                      capacity, n_frames, n_ch, out_pts_us);
             if (ret < 0)
                 return ret;
-            p->iamf_config_pending = false;
+            p->header_pending = false;
+            if (p->long_units) {
+                /* An empty packet here tells the bridge that it will be asked
+                 * for the rest of a unit, with empty packets too, and that the
+                 * units are put at their time here: it must not add silence for
+                 * those that are missing. */
+                ret = p->dl->process(p->renderer, no_data, 0, INT64_MIN, samples,
+                                     capacity, n_frames, n_ch, out_pts_us);
+                if (ret < 0)
+                    return ret;
+            }
         }
         return p->dl->process(p->renderer, mpkt->buffer, mpkt->len, pts_us,
                               samples, capacity, n_frames, n_ch, out_pts_us);
     }
     return p->dl->drain(p->renderer, samples, capacity, n_frames, n_ch,
                         out_pts_us);
+}
+
+/* OPY: the next piece of the current unit; no samples if it is
+ * over. *drain: whether it comes from what the engine's decode thread holds,
+ * which a retry with a larger buffer must know. */
+static int engine_continue(struct priv *p, int64_t pts_us, float *samples,
+                           size_t capacity, uintptr_t *n_frames, uint32_t *n_ch,
+                           int64_t *out_pts_us, bool *drain)
+{
+    if (!*drain) {
+        int ret = p->dl->process(p->renderer, no_data, 0, pts_us, samples,
+                                 capacity, n_frames, n_ch, out_pts_us);
+        if (ret != 0 || *n_frames > 0 || !p->decode_thread_live)
+            return ret;
+        /* Nothing, or nothing yet. This waits for it. */
+        *drain = true;
+    }
+    return engine_call(p, NULL, 0, samples, capacity, n_frames, n_ch, out_pts_us);
+}
+
+/* The end of the stream: what the engine still holds, a packet's audio per call;
+ * no samples once it holds nothing. For OPY, also what the bridge
+ * holds back until it knows what follows, which an empty packet tells. The order
+ * is that of "End of stream" in Omniphony's ABI.md: drain until nothing comes, an
+ * empty packet, drain again, until neither gives anything. *empty: whether the call
+ * is the empty packet, which a retry with a larger buffer must know. */
+static int engine_finish(struct priv *p, float *samples, size_t capacity,
+                         uintptr_t *n_frames, uint32_t *n_ch,
+                         int64_t *out_pts_us, bool *empty)
+{
+    while (1) {
+        int ret;
+        if (*empty) {
+            ret = p->dl->process(p->renderer, no_data, 0, INT64_MIN, samples,
+                                 capacity, n_frames, n_ch, out_pts_us);
+            if (ret > 0)
+                return ret;
+            *empty = false;
+            p->end_told = true;
+        } else {
+            ret = p->dl->drain(p->renderer, samples, capacity, n_frames, n_ch,
+                               out_pts_us);
+            if (ret == 0 && *n_frames == 0) {
+                if (!p->long_units || p->end_told)
+                    return 0;
+                *empty = true;
+                continue;
+            }
+        }
+        if (ret == 0 && *n_frames > 0)
+            p->end_told = false;
+        if (ret != 0 || *n_frames > 0)
+            return ret;
+    }
 }
 
 /* The probe is over and the source is channel-based, or never gave a frame to
@@ -686,14 +827,208 @@ static void probed_host(struct mp_filter *da, struct priv *p)
     process_host(da, p);
 }
 
+/* OPY: whether a unit with this timestamp in the container plays
+ * right after the one before it. Its timestamp and the one of the packet before
+ * are both rounded, which must not add up from one unit to the next. */
+static bool follows_on(struct priv *p, double pts)
+{
+    /* The engine carries timestamps in whole microseconds. */
+    return fabs(pts - p->block_end) <= p->pts_tolerance + 1e-6 &&
+           fabs(pts - p->units_end) <= p->pts_drift + 1e-6;
+}
+
+/* OPY: the first piece of a unit is there. Find where the unit
+ * plays, given its timestamp in the container. */
+static void place_unit(struct mp_filter *da, struct priv *p)
+{
+    double pts = p->unit_block;
+    p->silence = 0;
+    if (pts == MP_NOPTS_VALUE)
+        pts = p->unit_block = p->block_end;
+    if (pts != MP_NOPTS_VALUE && p->units_end != MP_NOPTS_VALUE) {
+        double gap = pts - p->units_end;
+        if (follows_on(p, pts)) {
+            pts = p->units_end;
+        } else if (gap > 0) {
+            p->silence = llrint(gap * p->sample_rate);
+            MP_VERBOSE(da, "gap of %f s at %f: silence\n", gap, p->units_end);
+        } else if (gap < 0) {
+            MP_WARN(da, "timestamps go back from %f to %f\n", p->units_end, pts);
+        }
+    }
+    p->unit_pts = pts;
+}
+
+/* OPY: count what is received of the current unit as its end. */
+static void update_unit_end(struct priv *p)
+{
+    if (p->unit_pts == MP_NOPTS_VALUE || p->sample_rate <= 0)
+        return;
+    double length = p->unit_frames / (double)p->sample_rate;
+    p->units_end = p->unit_pts + length;
+    p->block_end = p->unit_block + length;
+}
+
+/* OPY: take a piece of the current unit. */
+static void hold_piece(struct mp_filter *da, struct priv *p, struct mp_aframe *piece)
+{
+    int size = mp_aframe_get_size(piece);
+    p->unit_frames += size;
+    update_unit_end(p);
+    if (p->held) {
+        /* It waited to know whether the unit goes on. It does. */
+        int before = mp_aframe_get_size(p->held);
+        struct mp_aframe *both = mp_aframe_create();
+        mp_aframe_config_copy(both, p->held);
+        if (mp_aframe_config_equals(p->held, piece) &&
+            mp_aframe_pool_allocate(p->pool, both, before + size) >= 0 &&
+            mp_aframe_copy_samples(both, 0, p->held, 0, before) &&
+            mp_aframe_copy_samples(both, before, piece, 0, size))
+        {
+            mp_aframe_set_pts(both, mp_aframe_get_pts(p->held));
+            talloc_free(piece);
+            piece = both;
+        } else {
+            MP_VERBOSE(da, "the output changed: %d samples lost\n", before);
+            talloc_free(both);
+        }
+        talloc_free(p->held);
+    }
+    p->held = piece;
+    p->held_pos = 0;
+    p->held_waits = p->held_ends = false;
+}
+
+/* OPY: find what is to be handed on of the piece that is held:
+ * all of it, or as far as where the next unit starts. Returns false if that is
+ * not known yet: the next packet is not there, or held_waits is set and the
+ * engine must be asked for more of the unit. */
+static bool find_held_end(struct mp_filter *da, struct priv *p)
+{
+    if (!p->next_known) {
+        /* The packet is only looked at. */
+        if (!mp_pin_out_request_data(da->ppins[0]))
+            return false;
+        struct mp_frame frame = mp_pin_out_read(da->ppins[0]);
+        p->next_block = MP_NOPTS_VALUE;
+        if (frame.type == MP_FRAME_PACKET)
+            p->next_block = ((struct demux_packet *)frame.data)->pts;
+        mp_pin_out_unread(da->ppins[0], frame);
+        p->next_known = true;
+    }
+
+    int size = mp_aframe_get_size(p->held);
+    double next = p->next_block;
+    if (next != MP_NOPTS_VALUE && p->unit_pts != MP_NOPTS_VALUE &&
+        p->sample_rate > 0)
+    {
+        int64_t overlap = llrint((p->units_end - next) * p->sample_rate);
+        /* If the next one starts before this one even does, by either clock,
+         * there is nothing right to do: what it overlaps has been played.
+         * place_unit() warns. */
+        if (overlap > 0 &&
+            next >= MPMIN(p->unit_pts, p->unit_block) - p->pts_tolerance) {
+            /* What is still to come of this unit moves both ends that
+             * follows_on() looks at. Where the next one is past the reach of the
+             * first of them, that may bring it within. */
+            bool short_of = p->unit_open &&
+                next > p->block_end + p->pts_tolerance &&
+                p->units_end - next <= p->pts_drift;
+            if (!follows_on(p, next) && !short_of) {
+                MP_VERBOSE(da, "overlap at %f\n", next);
+                size -= MPMIN(overlap, size);
+                p->units_end = next;
+                p->unit_cut = true;
+            } else if (p->unit_open) {
+                p->held_waits = true;
+                return false;
+            }
+        }
+    }
+    p->held_ends = true;
+    p->held_end = size;
+    return true;
+}
+
+/* Hand on the next slice of what is held: the silence before it, then it. */
+static void write_held(struct mp_filter *da, struct priv *p)
+{
+    if (!mp_pin_in_needs_data(da->ppins[1]))
+        return;
+    if (!p->held_ends && !find_held_end(da, p)) {
+        if (p->held_waits)
+            mp_filter_internal_mark_progress(da);
+        return;
+    }
+
+    int left = p->held_end - p->held_pos;
+    if (p->silence <= 0 && left <= 0) {
+        TA_FREEP(&p->held);
+        mp_filter_internal_mark_progress(da);
+        return;
+    }
+    if (p->silence <= 0 && p->held_pos == 0 &&
+        left <= MPMAX(SLICE_FRAMES, p->sample_rate / 20))
+    {
+        /* As a rule: a piece goes on as it is, 40 ms long. */
+        struct mp_aframe *piece = p->held;
+        p->held = NULL;
+        mp_aframe_set_size(piece, left);
+        mp_pin_in_write(da->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, piece));
+        return;
+    }
+    int n = p->silence > 0 ? MPMIN(p->silence, SLICE_FRAMES)
+                           : MPMIN(left, SLICE_FRAMES);
+    double rate = mp_aframe_get_effective_rate(p->held);
+    double pts = mp_aframe_get_pts(p->held);
+
+    struct mp_aframe *slice = mp_aframe_create();
+    mp_aframe_config_copy(slice, p->held);
+    bool ok = mp_aframe_pool_allocate(p->pool, slice, n) >= 0;
+    if (ok) {
+        ok = p->silence > 0
+             ? mp_aframe_set_silence(slice, 0, n)
+             : mp_aframe_copy_samples(slice, 0, p->held, p->held_pos, n);
+    }
+    if (!ok) {
+        MP_ERR(da, "failed to make an output frame of %d samples\n", n);
+        talloc_free(slice);
+        TA_FREEP(&p->held);
+        mp_filter_internal_mark_failed(da);
+        return;
+    }
+    if (pts != MP_NOPTS_VALUE)
+        mp_aframe_set_pts(slice, pts + (p->held_pos - (double)p->silence) / rate);
+
+    if (p->silence > 0) {
+        p->silence -= n;
+    } else {
+        p->held_pos += n;
+    }
+    if (p->silence <= 0 && p->held_pos >= p->held_end)
+        TA_FREEP(&p->held);
+    mp_pin_in_write(da->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, slice));
+}
+
+/* Nothing handed on so far says where the next unit plays. */
+static void forget_units(struct priv *p)
+{
+    TA_FREEP(&p->held);
+    p->silence = 0;
+    p->units_end = p->block_end = MP_NOPTS_VALUE;
+    p->unit_open = p->held_waits = false;
+}
+
 /* Spatial mode: decode + VBAP-render through the engine. */
 static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_host)
 {
     struct mp_frame inframe = MP_NO_FRAME;
     struct demux_packet *mpkt = NULL;
-    if (p->draining) {
+    bool more = p->unit_open;   // ask for the next piece of a unit
+    if (p->draining || more) {
         /* End of stream: hand on what the engine still holds, a packet's
-         * audio per pass, then the EOF held back for it. */
+         * audio per pass, then the EOF held back for it. Or in the middle of
+         * a unit: the engine has its packet already. */
         if (!mp_pin_in_needs_data(da->ppins[1]))
             return;
     } else {
@@ -704,10 +1039,14 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         if (inframe.type == MP_FRAME_EOF) {
             if (p->engine_errors)
                 report_engine_errors(da, p, true);
-            if (p->decode_thread_live || p->look_ahead_live) {
+            if (p->decode_thread_live || p->look_ahead_live || p->long_units) {
                 /* While probing too: what the engine holds may be the first
                  * audio there is to classify the source from. */
                 p->draining = true;
+                p->end_told = false;
+                /* Nothing follows what comes now. */
+                p->next_known = true;
+                p->next_block = MP_NOPTS_VALUE;
                 p->eof_frame = inframe;
                 mp_filter_internal_mark_progress(da);
             } else if (probe_host && p->num_probe_packets > 0) {
@@ -747,7 +1086,8 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
     if (p->scratch_frames <= 0)
         p->scratch_frames = SCRATCH_FRAMES;
     size_t capacity = (size_t)p->scratch_frames * (size_t)p->scratch_ch_hwm;
-    float *samples = talloc_array(NULL, float, capacity);
+    MP_TARRAY_GROW(p, p->scratch, capacity - 1);
+    float *samples = p->scratch;
 
     uintptr_t n_frames = 0;
     uint32_t n_ch = 0;
@@ -758,8 +1098,24 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
 
     report_heard(p);
 
-    int ret = engine_call(p, mpkt, pts_us, samples, capacity,
-                          &n_frames, &n_ch, &out_pts_us);
+    if (p->long_units && mpkt) {
+        p->unit_open = true;
+        p->unit_block = pts;
+        p->unit_frames = 0;
+        p->unit_cut = p->next_known = false;
+    }
+    if (more) {
+        pts = p->unit_block;
+        pts_us = pts == MP_NOPTS_VALUE ? INT64_MIN : (int64_t)llrint(pts * 1e6);
+    }
+    bool from_drain = false;
+    bool from_empty = false;
+    int ret = more ? engine_continue(p, pts_us, samples, capacity, &n_frames,
+                                     &n_ch, &out_pts_us, &from_drain)
+            : mpkt ? engine_call(p, mpkt, pts_us, samples, capacity,
+                                 &n_frames, &n_ch, &out_pts_us)
+                   : engine_finish(p, samples, capacity, &n_frames, &n_ch,
+                                   &out_pts_us, &from_empty);
     /* A short buffer: the packet is decoded and rendered already, and an engine
      * from ABI 0.10 on (Omniphony #570) holds that audio and hands it back when
      * called again with the same packet, without decoding it a second time.
@@ -768,7 +1124,8 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
      * Both stay raised, so this costs a retry the first time, not every packet.
      * Older engines would decode the packet again and advance the bridge
      * twice, so for them the packet is dropped, as before. */
-    for (int attempt = 0; ret > 0 && attempt < SCRATCH_RETRIES; attempt++) {
+    int retries = p->long_units ? SCRATCH_RETRIES_LONG : SCRATCH_RETRIES;
+    for (int attempt = 0; ret > 0 && attempt < retries; attempt++) {
         uint32_t now_ch = p->dl->channel_count(p->renderer);
         if (p->dl->abi_minor < 10) {
             if (now_ch > 0 && now_ch <= MP_NUM_CHANNELS && (int)now_ch > p->scratch_ch_hwm)
@@ -784,12 +1141,20 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
                        "with %d frames x %d ch\n", capacity, p->scratch_frames,
                    p->scratch_ch_hwm);
         capacity = (size_t)p->scratch_frames * (size_t)p->scratch_ch_hwm;
-        talloc_free(samples);
-        samples = talloc_array(NULL, float, capacity);
-        ret = engine_call(p, mpkt, pts_us, samples, capacity,
-                          &n_frames, &n_ch, &out_pts_us);
+        MP_TARRAY_GROW(p, p->scratch, capacity - 1);
+        samples = p->scratch;
+        ret = more ? engine_continue(p, pts_us, samples, capacity, &n_frames,
+                                     &n_ch, &out_pts_us, &from_drain)
+            : mpkt ? engine_call(p, mpkt, pts_us, samples, capacity,
+                                 &n_frames, &n_ch, &out_pts_us)
+                   : engine_finish(p, samples, capacity, &n_frames, &n_ch,
+                                   &out_pts_us, &from_empty);
     }
-    if (ret < 0 && mpkt) {
+    if (more && (ret != 0 || n_frames == 0)) {
+        /* The unit is over, or the engine failed on the rest of it. */
+        p->unit_open = p->held_waits = false;
+    }
+    if (ret < 0 && (mpkt || more)) {
         /* The engine could not decode or render the packet (the bridge
          * rejected it, say). Its audio is lost, the stream is not: drop it and
          * go on with the next one, as mpv's own decoders do. Ending the pass
@@ -810,8 +1175,8 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         /* A failed drain is not retried: an engine that fails every time
          * would keep this filter spinning. What it still held is given up,
          * and the EOF goes on below. */
-        MP_ERR(da, "orender_drain error %d; dropping what the engine still "
-                   "held\n", ret);
+        MP_ERR(da, "orender error %d at the end; dropping what the engine "
+                   "still held\n", ret);
         n_frames = 0;
     }
     if (p->engine_errors)
@@ -823,9 +1188,8 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         goto done;
     }
 
-    if (!mpkt && n_frames == 0) {
+    if (!mpkt && !more && n_frames == 0) {
         /* Drained: nothing is left in the engine, so the EOF can go on. */
-        talloc_free(samples);
         if (probe_host && p->num_probe_packets > 0) {
             /* Not one frame to classify from. (With no packet either, nothing
              * is known of the source: it is probed again after a seek.) */
@@ -838,7 +1202,7 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         return;
     }
 
-    if (p->dl->have_output_packet_pts) {
+    if (p->dl->have_output_packet_pts && !p->long_units) {
         int64_t in_pts = INT64_MIN;
         if (p->dl->output_packet_pts(p->renderer, &in_pts) == 1)
             pts = in_pts == INT64_MIN ? MP_NOPTS_VALUE : in_pts / 1e6;
@@ -867,7 +1231,6 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
         /* The bridge produced a real non-object frame: classification is now
          * definitive. Discard the probe render and replay from packet zero
          * via the native child. */
-        talloc_free(samples);
         probed_host(da, p);
         return;
     }
@@ -963,6 +1326,16 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
                    p->sample_rate > 0 ? latency * 1000.0 / p->sample_rate : 0.0);
         p->last_latency = latency;
     }
+    if (p->long_units) {
+        if (p->unit_cut)
+            goto done;      /* the next unit plays there */
+        if (p->unit_frames == 0)
+            place_unit(da, p);
+        pts = p->unit_pts;
+        if (pts != MP_NOPTS_VALUE && p->sample_rate > 0)
+            pts += p->unit_frames / (double)p->sample_rate;
+    }
+
     /* Mapped before the shift below: the engine marks a block where it
      * decoded it, and the listener reaches that block when the content it
      * decoded there plays, which is this pts. */
@@ -983,7 +1356,7 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
     mp_aframe_set_pts(out, pts);
 
     /* format + rate + chmap must be set before allocating the data buffer. */
-    if (!mp_aframe_alloc_data(out, n_frames)) {
+    if (mp_aframe_pool_allocate(p->pool, out, n_frames) < 0) {
         MP_ERR(da, "failed to allocate output frame (%zu frames, %u ch)\n",
                n_frames, n_ch);
         TA_FREEP(&out);
@@ -1000,8 +1373,12 @@ static void process_spatial(struct mp_filter *da, struct priv *p, bool probe_hos
     }
     memcpy(data[0], samples, n_frames * (size_t)n_ch * sizeof(float));
 
+    if (p->long_units) {
+        hold_piece(da, p, out);
+        out = NULL;
+    }
+
 done:
-    talloc_free(samples);
     talloc_free(mpkt);
     if (probe_host && p->num_probe_packets >= MAX_PROBE_PACKETS) {
         MP_WARN(da, "no frame from orender in %d packets; decoding natively\n",
@@ -1009,7 +1386,9 @@ done:
         probed_host(da, p);
         return;
     }
-    if (out) {
+    if (p->held) {
+        write_held(da, p);
+    } else if (out) {
         mp_pin_in_write(da->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, out));
     } else if (failed) {
         mp_filter_internal_mark_failed(da);
@@ -1029,6 +1408,16 @@ done:
 static void ad_orender_process(struct mp_filter *da)
 {
     struct priv *p = da->priv;
+
+    if (p->engine_only && p->force_host) {
+        give_up(da, p);
+        return;
+    }
+
+    if (p->held && !p->held_waits) {
+        write_held(da, p);
+        return;
+    }
 
     /* The live channel mode only selects what to do with channel-based sources.
      * Object content identified by the container or bridge always stays on the
@@ -1053,7 +1442,7 @@ static void ad_orender_process(struct mp_filter *da)
         if (path == PATH_SPATIAL) {
             if (p->renderer)
                 p->dl->reset(p->renderer);
-            p->iamf_config_pending = p->iamf;
+            p->header_pending = p->engine_only;
             heard_map_clear(p);
             p->checked_spatial = false;
             p->dl->overlay_set_rendering(1);  // show the spatial overlay again
@@ -1087,13 +1476,16 @@ static void ad_orender_reset(struct mp_filter *da)
     struct priv *p = da->priv;
     if (p->renderer)
         p->dl->reset(p->renderer);
-    p->iamf_config_pending = p->iamf;
+    p->header_pending = p->engine_only;
     heard_map_clear(p);
+    forget_units(p);
     if (p->native && p->native->f)
         mp_filter_reset(p->native->f);
     clear_probe_packets(p);
     p->checked_spatial = false;
     p->active_path = PATH_NONE;
+    if (p->engine_only)
+        p->force_host = p->gave_up = false; // the layout may be another one now
     /* A seek past the EOF: the engine reset above discarded what was left. */
     p->draining = false;
     mp_frame_unref(&p->eof_frame);
@@ -1103,6 +1495,7 @@ static void ad_orender_destroy(struct mp_filter *da)
 {
     struct priv *p = da->priv;
     clear_probe_packets(p);
+    forget_units(p);
     if (p->engine_errors)
         report_engine_errors(da, p, true);
     /* The native child is a talloc child of `da` and is freed with it; the
@@ -1130,13 +1523,13 @@ static struct mp_decoder *create(struct mp_filter *parent,
     if (!codec->codec ||
         (strcmp(codec->codec, "truehd") != 0 && strcmp(codec->codec, "eac3") != 0 &&
          strcmp(codec->codec, "ac3") != 0 && strcmp(codec->codec, "dts") != 0 &&
-         strcmp(codec->codec, "iamf") != 0))
+         strcmp(codec->codec, "iamf") != 0 && strcmp(codec->codec, "opy") != 0))
         return NULL;
 
     /* IAMF extradata is the IAConfigurationBox payload: version 1, a leb128
      * size, then the descriptor OBUs the bridge reads. */
-    const uint8_t *iamf_config = NULL;
-    size_t iamf_config_len = 0;
+    const uint8_t *header = NULL;
+    size_t header_len = 0;
     if (strcmp(codec->codec, "iamf") == 0) {
         const uint8_t *x = codec->extradata;
         int x_len = codec->extradata_size;
@@ -1154,13 +1547,46 @@ static struct mp_decoder *create(struct mp_filter *parent,
                                 "version 1)\n");
             return NULL;
         }
-        iamf_config = x + at;
-        iamf_config_len = size;
+        header = x + at;
+        header_len = size;
+    }
+
+    /* The bridge reads this one as it is, or nearly so. */
+    uint8_t *own_header = NULL;
+    bool long_units = strcmp(codec->codec, "opy") == 0;
+    if (long_units) {
+        header = codec->extradata;
+        header_len = codec->extradata_size;
+        if (!header || !header_len) {
+            mp_err(parent->log, "OPY track without a header "
+                                "(CodecPrivate)\n");
+            return NULL;
+        }
+        if (codec->presentation > 0) {
+            /* The engine takes the choice of a presentation from its
+             * configuration only, when it starts, so it can not be told which
+             * one this track is. Instead, the bridge gets a header that lists no
+             * other. The configuration then changes nothing: if it asks for a
+             * presentation that is not there, the bridge plays the first one. */
+            bstr chosen = opy_select_presentation(NULL,
+                (bstr){codec->extradata, codec->extradata_size},
+                codec->presentation - 1);
+            if (!chosen.len) {
+                mp_err(parent->log, "OPY track without its "
+                                    "presentation %d\n", codec->presentation);
+                return NULL;
+            }
+            header = own_header = chosen.start;
+            header_len = chosen.len;
+        }
     }
 
     struct mp_filter *da = mp_filter_create(parent, &ad_orender_filter);
-    if (!da)
+    if (!da) {
+        talloc_free(own_header);
         return NULL;
+    }
+    talloc_steal(da, own_header);
 
     mp_filter_add_pin(da, MP_PIN_IN, "in");
     mp_filter_add_pin(da, MP_PIN_OUT, "out");
@@ -1170,13 +1596,23 @@ static struct mp_decoder *create(struct mp_filter *parent,
     struct priv *p = da->priv;
     p->log = da->log;
     p->codec = codec;
+    p->pool = mp_aframe_pool_create(p);
     p->sample_rate = codec->samplerate;
     p->active_path = PATH_NONE;
     p->source_spatial = codec_is_spatial_hint(codec);
-    p->iamf = iamf_config != NULL;
-    p->iamf_config = iamf_config;
-    p->iamf_config_len = iamf_config_len;
-    p->iamf_config_pending = p->iamf;
+    p->engine_only = header != NULL;
+    p->header = header;
+    p->header_len = header_len;
+    p->header_pending = p->engine_only;
+    p->long_units = long_units;
+    p->units_end = p->block_end = MP_NOPTS_VALUE;
+    p->pts_tolerance = LONG_UNIT_TOLERANCE;
+    p->pts_drift = LONG_UNIT_DRIFT;
+    if (long_units && codec->native_tb_den > 0) {
+        double tick = codec->native_tb_num / (double)codec->native_tb_den;
+        p->pts_tolerance = MPMAX(p->pts_tolerance, tick);
+        p->pts_drift = MPMAX(p->pts_drift, tick);
+    }
     /* The hint is provisional: routing follows the *decoded* fact (the
      * engine's has_objects is live), so classification only happens once the
      * bridge has produced frames. A container-profiled DTS:X track whose
@@ -1185,10 +1621,10 @@ static struct mp_decoder *create(struct mp_filter *parent,
      * the hint here left the embedded engine passing through silence
      * forever (channel-object contract, phase 5). */
     p->source_classified = false;
-    if (p->iamf) {
-        /* Nothing to classify and nothing to fall back to: IAMF always
-         * renders through the engine (the bridge renders every mix to a bed
-         * the engine then places), whatever the live channel mode says. */
+    if (p->engine_only) {
+        /* Nothing to classify and nothing to fall back to: these always
+         * render through the engine (the bridge renders every IAMF mix to a
+         * bed the engine then places), whatever the live channel mode says. */
         p->source_spatial = true;
         p->source_classified = true;
     }
@@ -1235,6 +1671,22 @@ static struct mp_decoder *create(struct mp_filter *parent,
     };
 
     p->renderer = p->dl->create(&cfg);
+    if (p->engine_only) {
+        /* Without a native decoder to go on with, say so now: the player then
+         * plays the file without this track. */
+        if (!p->renderer) {
+            MP_ERR(da, "orender_create failed, and nothing else decodes '%s'; "
+                       "the reason is on stderr (if no decoder bridge loaded, "
+                       "see render.bridge_paths in your omniphony config or "
+                       "--ad-orender-bridge-path)\n", codec->codec);
+        } else if (!build_chmap(p) && p->chmap.num == 0) {
+            no_output_chmap(da, p);
+        }
+        if (!p->renderer || p->force_host) {
+            talloc_free(da);
+            return NULL;
+        }
+    }
     if (!p->renderer) {
         /* The engine could not start (e.g. no decoder bridge loaded from
          * render.bridge_paths). Rather than leave the track with no decoder at
@@ -1273,8 +1725,10 @@ static struct mp_decoder *create(struct mp_filter *parent,
     /* Let the engine hold packets back while an option of the user's needs to
      * know what comes next (object_curves), on the same grounds; never on a
      * live source, where half a second is not there to be read (an engine
-     * older than ABI minor 13 answers -1 for the unknown key). */
-    if (p->renderer && p->dl->have_output_packet_pts) {
+     * older than ABI minor 13 answers -1 for the unknown key). Not for OPY
+     * either: its units are put at their time by what each call gives back, so
+     * none may come back later, or two at once. */
+    if (p->renderer && p->dl->have_output_packet_pts && !p->long_units) {
         bool offered = p->dl->set_option(p->renderer, "look_ahead",
                                          codec->live ? "off" : "live") == 0;
         p->look_ahead_live = offered && !codec->live;
@@ -1318,8 +1772,10 @@ static struct mp_decoder *create(struct mp_filter *parent,
         p->orender_desc = "AC-3";
     else if (strcmp(codec->codec, "dts") == 0)
         p->orender_desc = "DTS";
-    else if (p->iamf)
+    else if (strcmp(codec->codec, "iamf") == 0)
         p->orender_desc = "IAMF";
+    else if (strcmp(codec->codec, "opy") == 0)
+        p->orender_desc = "OPY";
     else
         p->orender_desc = "TrueHD";
     codec->codec_desc = p->orender_desc;
@@ -1343,6 +1799,8 @@ static void add_decoders(struct mp_decoder_list *list)
     mp_add_decoder(list, "dts", "orender",
                    "Spatial audio via liborender (VBAP object rendering)");
     mp_add_decoder(list, "iamf", "orender",
+                   "Spatial audio via liborender (VBAP object rendering)");
+    mp_add_decoder(list, "opy", "orender",
                    "Spatial audio via liborender (VBAP object rendering)");
 }
 

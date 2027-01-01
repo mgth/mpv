@@ -406,6 +406,16 @@ static void resolve_timestamps(struct tl_part *part, struct demuxer *demuxer)
         part->offset = demuxer->start_time;
 }
 
+// The number of streams, those of one OPY track taken together: of its
+// presentations, only the first one counts.
+static int count_tracks(struct demuxer *d)
+{
+    int tracks = 0;
+    for (int n = 0; n < demux_get_num_stream(d); n++)
+        tracks += demux_get_stream(d, n)->codec->presentation <= 1;
+    return tracks;
+}
+
 static struct timeline_par *build_timeline(struct timeline *root,
                                            struct tl_root *edl_root,
                                            struct tl_parts *parts)
@@ -551,8 +561,12 @@ static struct timeline_par *build_timeline(struct timeline *root,
             struct demuxer *s = tl->parts[n].source;
             if (!s)
                 continue;
-            if (!tl->track_layout ||
-                demux_get_num_stream(s) > demux_get_num_stream(tl->track_layout))
+            struct demuxer *best = tl->track_layout;
+            int more = best ? count_tracks(s) - count_tracks(best) : 1;
+            // As many tracks: the one with more languages in them.
+            if (!more)
+                more = demux_get_num_stream(s) - demux_get_num_stream(best);
+            if (more > 0)
                 tl->track_layout = s;
         }
     }

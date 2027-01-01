@@ -467,12 +467,15 @@ static bool reinit_decoder(struct priv *p)
              strcmp(p->codec->codec, "eac3") == 0 ||
              strcmp(p->codec->codec, "ac3") == 0 ||
              strcmp(p->codec->codec, "dts") == 0 ||
-             strcmp(p->codec->codec, "iamf") == 0) &&
+             strcmp(p->codec->codec, "iamf") == 0 ||
+             strcmp(p->codec->codec, "opy") == 0) &&
             decoder_list_has(user_list, "orender"))
         {
             struct mp_decoder_list *ol =
                 talloc_zero(NULL, struct mp_decoder_list);
-            ad_orender.add_decoders(ol);
+            // Once: add_decoders() has an entry per codec, all tried in turn.
+            mp_add_decoder(ol, p->codec->codec, "orender",
+                           "Spatial audio via liborender (VBAP object rendering)");
             if (ol->num_entries) {
                 driver = &ad_orender;
                 list = ol;

@@ -62,6 +62,7 @@
 #include "codec_tags.h"
 
 #include "common/msg.h"
+#include "common/opy_header.h"
 
 static const unsigned char sipr_swaps[38][2] = {
     {0,63},{1,22},{2,44},{3,90},{5,81},{7,31},{8,86},{9,58},{10,36},{12,68},
@@ -101,6 +102,10 @@ typedef struct mkv_track {
     uint64_t uid;
     char *name;
     struct sh_stream *stream;
+    // OPY with several presentations: one stream for each of
+    // them, all fed by the blocks of this track. The first one is `stream`.
+    struct sh_stream **presentations;
+    int num_presentations;      // 0, or at least 2
 
     char *codec_id;
     char *language;
@@ -127,6 +132,19 @@ typedef struct mkv_track {
     double default_duration;
     double codec_delay;
     double seek_preroll;   // SeekPreRoll, seconds (0 when absent)
+    bool scaled_timestamps; // TrackTimestampScale other than 1
+    bool ambiguous;         // an element that says how to read it is repeated
+
+    // Audio whose blocks last long (a second is usual) and carry their own
+    // exact length: a seek must return the block that began before its target
+    // (see block_reaches_target()).
+    bool long_blocks;
+    int64_t long_block_span;    // none lasts longer (nanoseconds); 0: unknown
+    // The first block known to have a CodecState, by its position in the file:
+    // the track plays as far as that. 0 if the cues state one.
+    bool codec_state;
+    int64_t codec_state_pos;
+    bool codec_state_reported;
 
     int default_track;
     int forced_track;
@@ -173,6 +191,7 @@ typedef struct mkv_index {
 struct block_info {
     uint64_t duration, discardpadding;
     bool simple, keyframe, duration_known;
+    bool codec_state;   // the block group has a CodecState
     int64_t timecode;
     mkv_track_t *track;
     // Actual packet data.
@@ -191,6 +210,8 @@ typedef struct mkv_demuxer {
 
     mkv_track_t **tracks;
     int num_tracks;
+    int num_extra_streams;      // beyond the first one of each track
+    bool has_info;
 
     struct ebml_tags *tags;
 
@@ -198,6 +219,7 @@ typedef struct mkv_demuxer {
 
     uint64_t cluster_start;
     uint64_t cluster_end;
+    uint64_t first_cluster;     // position of the first one (0: unknown)
 
     mkv_index_t *indexes;
     size_t num_indexes;
@@ -213,6 +235,11 @@ typedef struct mkv_demuxer {
     int num_headers;
 
     int64_t skip_to_timecode;
+    int64_t long_blocks_from;   // the same for tracks with long_blocks
+
+    // Numbers of the tracks for which the cues state a CodecState.
+    int *cue_states;
+    int num_cue_states;
     int v_skip_to_keyframe, a_skip_to_keyframe;
     int a_skip_preroll;
     int subtitle_preroll;
@@ -281,6 +308,24 @@ static void probe_last_timestamp(struct demuxer *demuxer, int64_t start_pos);
 static void probe_first_timestamp(struct demuxer *demuxer);
 static int read_next_block_into_queue(demuxer_t *demuxer);
 static void free_block(struct block_info *block);
+
+// Return the streams made from the track one by one, then NULL.
+static struct sh_stream *track_stream(mkv_track_t *track, int n)
+{
+    if (track->num_presentations)
+        return n < track->num_presentations ? track->presentations[n] : NULL;
+    return n == 0 ? track->stream : NULL;
+}
+
+static bool track_is_selected(mkv_track_t *track)
+{
+    struct sh_stream *sh;
+    for (int n = 0; (sh = track_stream(track, n)); n++) {
+        if (demux_stream_is_selected(sh))
+            return true;
+    }
+    return false;
+}
 
 static void add_packet(struct demuxer *demuxer, struct sh_stream *stream,
                        struct demux_packet *pkt)
@@ -440,6 +485,7 @@ static int demux_mkv_read_info(demuxer_t *demuxer)
     struct ebml_parse_ctx parse_ctx = {demuxer->log};
     if (ebml_read_element(s, &parse_ctx, &info, &ebml_info_desc) < 0)
         return -1;
+    mkv_d->has_info = true;
     if (info.muxing_app)
         MP_DBG(demuxer, "| + muxing app: %s\n", info.muxing_app);
     if (info.writing_app)
@@ -870,6 +916,7 @@ static void demux_mkv_free_trackentry(mkv_track_t *track)
 }
 
 static void parse_trackentry(struct demuxer *demuxer,
+                             struct ebml_parse_ctx *ctx,
                              struct ebml_track_entry *entry)
 {
     mkv_demuxer_t *mkv_d = (mkv_demuxer_t *) demuxer->priv;
@@ -983,6 +1030,14 @@ static void parse_trackentry(struct demuxer *demuxer,
         track->codec_delay = entry->codec_delay / 1e9;
     if (entry->n_seek_pre_roll)
         track->seek_preroll = entry->seek_pre_roll / 1e9;
+    if (entry->n_track_timecode_scale)
+        track->scaled_timestamps = entry->track_timecode_scale != 1.0;
+    for (int i = 0; i < ctx->num_repeated; i++) {
+        int *n = ctx->repeated[i];
+        track->ambiguous |= n == &entry->n_track_number || n == &entry->n_codec_id ||
+                            n == &entry->n_codec_private ||
+                            n == &entry->n_track_timecode_scale;
+    }
 
     if (entry->n_block_addition_mapping) {
         parse_block_addition_mapping(demuxer, track,
@@ -991,6 +1046,24 @@ static void parse_trackentry(struct demuxer *demuxer,
     }
 
     mkv_d->tracks[mkv_d->num_tracks++] = track;
+}
+
+static void note_codec_state(mkv_track_t *track, int64_t pos)
+{
+    if (!track->codec_state || pos < track->codec_state_pos)
+        track->codec_state_pos = pos;
+    track->codec_state = true;
+}
+
+// The cues may come before the tracks, or after them.
+static void apply_cue_states(mkv_demuxer_t *mkv_d)
+{
+    for (int i = 0; i < mkv_d->num_cue_states; i++) {
+        for (int n = 0; n < mkv_d->num_tracks; n++) {
+            if (mkv_d->tracks[n]->tnum == mkv_d->cue_states[i])
+                note_codec_state(mkv_d->tracks[n], 0);
+        }
+    }
 }
 
 static int demux_mkv_read_tracks(demuxer_t *demuxer)
@@ -1009,9 +1082,10 @@ static int demux_mkv_read_tracks(demuxer_t *demuxer)
                                       tracks.n_track_entry);
     for (int i = 0; i < tracks.n_track_entry; i++) {
         MP_DBG(demuxer, "| + a track...\n");
-        parse_trackentry(demuxer, &tracks.track_entry[i]);
+        parse_trackentry(demuxer, &parse_ctx, &tracks.track_entry[i]);
     }
     talloc_free(parse_ctx.talloc_ctx);
+    apply_cue_states(mkv_d);
     return 0;
 }
 
@@ -1064,10 +1138,27 @@ static int demux_mkv_read_cues(demuxer_t *demuxer)
     }
 
     MP_VERBOSE(demuxer, "Parsing cues...\n");
+    // A wrong position may lead to those of another segment.
+    int64_t start = stream_tell(s);
+    bool ours = start >= mkv_d->segment_start &&
+                (mkv_d->segment_end <= 0 || start < mkv_d->segment_end);
+
     struct ebml_cues cues = {0};
     struct ebml_parse_ctx parse_ctx = {demuxer->log};
     if (ebml_read_element(s, &parse_ctx, &cues, &ebml_cues_desc) < 0)
         return -1;
+
+    for (int i = 0; i < cues.n_cue_point; i++) {
+        struct ebml_cue_point *cuepoint = &cues.cue_point[i];
+        for (int c = 0; c < cuepoint->n_cue_track_positions; c++) {
+            struct ebml_cue_track_positions *pos = &cuepoint->cue_track_positions[c];
+            if (pos->cue_codec_state && ours) {
+                MP_TARRAY_APPEND(mkv_d, mkv_d->cue_states, mkv_d->num_cue_states,
+                                 pos->cue_track);
+            }
+        }
+    }
+    apply_cue_states(mkv_d);
 
     for (int i = 0; i < cues.n_cue_point; i++) {
         struct ebml_cue_point *cuepoint = &cues.cue_point[i];
@@ -1286,6 +1377,22 @@ static int demux_mkv_read_tags(demuxer_t *demuxer)
     return 0;
 }
 
+static void add_simple_tags(struct mp_tags *dst, struct ebml_tag *tag)
+{
+    for (int j = 0; j < tag->n_simple_tag; j++) {
+        if (tag->simple_tag[j].tag_name && tag->simple_tag[j].tag_string) {
+            char *name = tag->simple_tag[j].tag_name;
+            char *val = tag->simple_tag[j].tag_string;
+            char *old = mp_tags_get_str(dst, name);
+            if (old)
+                val = talloc_asprintf(NULL, "%s / %s", old, val);
+            mp_tags_set_str(dst, name, val);
+            if (old)
+                talloc_free(val);
+        }
+    }
+}
+
 static void process_tags(demuxer_t *demuxer)
 {
     struct mkv_demuxer *mkv_d = demuxer->priv;
@@ -1321,9 +1428,9 @@ static void process_tags(demuxer_t *demuxer)
                 if (mkv_d->tracks[n]->uid ==
                     tag.targets.target_track_uid)
                 {
-                    struct sh_stream *sh = mkv_d->tracks[n]->stream;
-                    if (sh)
-                        dst = sh->tags;
+                    struct sh_stream *sh;
+                    for (int k = 0; (sh = track_stream(mkv_d->tracks[n], k)); k++)
+                        add_simple_tags(sh->tags, &tag);
                     break;
                 }
             }
@@ -1333,20 +1440,8 @@ static void process_tags(demuxer_t *demuxer)
             dst = demuxer->metadata;
         }
 
-        if (dst) {
-            for (int j = 0; j < tag.n_simple_tag; j++) {
-                if (tag.simple_tag[j].tag_name && tag.simple_tag[j].tag_string) {
-                    char *name = tag.simple_tag[j].tag_name;
-                    char *val = tag.simple_tag[j].tag_string;
-                    char *old = mp_tags_get_str(dst, name);
-                    if (old)
-                        val = talloc_asprintf(NULL, "%s / %s", old, val);
-                    mp_tags_set_str(dst, name, val);
-                    if (old)
-                        talloc_free(val);
-                }
-            }
-        }
+        if (dst)
+            add_simple_tags(dst, &tag);
     }
 }
 
@@ -1504,6 +1599,16 @@ static int read_deferred_element(struct demuxer *demuxer,
     return read_header_element(demuxer, elem->id, elem->pos);
 }
 
+static bool has_opy_track(struct mkv_demuxer *mkv_d)
+{
+    for (int n = 0; n < mkv_d->num_tracks; n++) {
+        const char *codec_id = mkv_d->tracks[n]->codec_id;
+        if (codec_id && strcmp(codec_id, "A_OPY1") == 0)
+            return true;
+    }
+    return false;
+}
+
 static void read_deferred_cues(demuxer_t *demuxer)
 {
     mkv_demuxer_t *mkv_d = demuxer->priv;
@@ -1517,6 +1622,13 @@ static void read_deferred_cues(demuxer_t *demuxer)
         if (elem->id == MATROSKA_ID_CUES)
             read_deferred_element(demuxer, elem);
     }
+}
+
+// The index that FFmpeg gives to the track whose first stream is added next.
+static int next_ff_index(struct demuxer *demuxer)
+{
+    mkv_demuxer_t *mkv_d = demuxer->priv;
+    return demux_get_num_stream(demuxer) - mkv_d->num_extra_streams;
 }
 
 static void add_coverart(struct demuxer *demuxer)
@@ -1537,6 +1649,7 @@ static void add_coverart(struct demuxer *demuxer)
             sh->image = true;
         }
         sh->title = att->name;
+        sh->ff_index = next_ff_index(demuxer);
         demux_add_sh_stream(demuxer, sh);
     }
 }
@@ -1550,6 +1663,7 @@ static void init_track(demuxer_t *demuxer, mkv_track_t *track,
         sh->lang = track->language;
 
     sh->demuxer_id = track->tnum;
+    sh->ff_index = next_ff_index(demuxer);
     sh->title = track->name;
     sh->default_track = track->default_track;
     sh->forced_track = track->forced_track;
@@ -1890,8 +2004,60 @@ static const char *const mkv_audio_tags[][2] = {
     // IAConfigurationBox payload, each Block one temporal unit. No lavc
     // decoder: only --ad=orender plays it.
     { "A_IAMF",                 "iamf" },
+    // OPY, version 1 of its bitstream (provisional ID).
+    // CodecPrivate is the start of the stream up to its first unit, each
+    // Block one whole unit. The demuxer looks for the presentations in the
+    // former, and never into the latter. No lavc decoder: only --ad=orender
+    // plays it.
+    { "A_OPY1",                 "opy" },
     { NULL },
 };
+
+// Add the streams of an OPY track, of which sh is ready: one for
+// each presentation, so that they are chosen like any audio track, or a single one
+// if there are not several or if the header can not be read.
+static void add_presentations(demuxer_t *demuxer, mkv_track_t *track,
+                              struct sh_stream *sh)
+{
+    bstr header = {sh->codec->extradata, sh->codec->extradata_size};
+    struct opy_presentation *list;
+    int num = opy_get_presentations(track, header, &list);
+    MP_VERBOSE(demuxer, "Track %u: %d presentation(s) found.\n", track->tnum, num);
+
+    for (int n = 0; n < MPMAX(num, 1); n++) {
+        struct sh_stream *cur = sh;
+        if (n > 0) {
+            cur = demux_alloc_sh_stream(STREAM_AUDIO);
+            init_track(demuxer, track, cur);
+            *cur->codec = *sh->codec;
+            cur->seek_preroll = sh->seek_preroll;
+            cur->pts_error = sh->pts_error;
+            cur->default_track = false;
+            cur->ff_index = sh->ff_index;
+        }
+        char *lang = NULL;
+        if (num > 0 && list[n].language.len && bstrcasecmp0(list[n].language, "und"))
+            lang = bstrto0(cur, list[n].language);
+        if (num > 1) {
+            // What the container states is about all of them together.
+            cur->lang = lang;
+            if (list[n].name.len)
+                cur->title = bstrto0(cur, list[n].name);
+            cur->codec->presentation = n + 1;
+            MP_TARRAY_APPEND(track, track->presentations,
+                             track->num_presentations, cur);
+        } else if (!cur->lang) {
+            cur->lang = lang;
+        }
+        demux_add_sh_stream(demuxer, cur);
+    }
+    track->stream = sh;
+    if (num > 1) {
+        mkv_demuxer_t *mkv_d = demuxer->priv;
+        mkv_d->num_extra_streams += num - 1;
+    }
+    talloc_free(list);
+}
 
 static int demux_mkv_open_audio(demuxer_t *demuxer, mkv_track_t *track)
 {
@@ -2128,6 +2294,52 @@ static int demux_mkv_open_audio(demuxer_t *demuxer, mkv_track_t *track)
             goto error;
         // ATRAC1 uses a constant frame size.
         sh_a->block_align = sh_a->channels.num * 212;
+    } else if (!strcmp(codec, "opy")) {
+        mkv_demuxer_t *mkv_d = demuxer->priv;
+        if (track->scaled_timestamps) {
+            MP_ERR(demuxer, "Track %u: TrackTimestampScale is not supported "
+                   "with '%s'.\n", track->tnum, track->codec_id);
+            sh_a->codec = NULL;
+            goto error;
+        }
+        if (track->ambiguous || !mkv_d->has_info) {
+            MP_ERR(demuxer, "Track %u: %s.\n", track->tnum, track->ambiguous ?
+                   "repeated elements in its description" : "the file has no Info");
+            sh_a->codec = NULL;
+            goto error;
+        }
+        bstr header = demux_mkv_decode(demuxer->log, track,
+                                       (bstr){extradata, extradata_len}, 2);
+        if (!header.len) {
+            sh_a->codec = NULL;
+            goto error;
+        }
+        if (header.start != extradata)
+            extradata = talloc_memdup(sh_a, header.start, header.len);
+        extradata_len = header.len;
+        // The stream knows better than its container. If this one can not be
+        // read, the decoder refuses it.
+        struct opy_format format;
+        if (opy_get_format(header, &format)) {
+            if (format.sample_rate != sh_a->samplerate) {
+                MP_WARN(demuxer, "Track %u: the container states %d Hz, "
+                        "the stream %d Hz.\n", track->tnum, sh_a->samplerate,
+                        format.sample_rate);
+                sh_a->samplerate = format.sample_rate;
+            }
+            // (One tick more, for what rounding does to the timestamps.)
+            track->long_block_span = mkv_d->tc_scale +
+                llrint(format.unit_size * 1e9 / format.sample_rate);
+        }
+        // The elements of a stream are not loudspeaker channels: Channels is a
+        // constant that says nothing, so state none.
+        sh_a->channels = (struct mp_chmap){0};
+        // Every sample of a unit is played, and none is needed before it.
+        track->codec_delay = 0;
+        track->long_blocks = true;
+        // The decoder tells rounded timestamps from real gaps with this.
+        sh_a->native_tb_num = MPCLAMP(mkv_d->tc_scale, 1, INT_MAX);
+        sh_a->native_tb_den = 1000000000;
     }
 
     // Some files have broken default DefaultDuration set, which will lead to
@@ -2151,7 +2363,13 @@ static int demux_mkv_open_audio(demuxer_t *demuxer, mkv_track_t *track)
     if (strcmp(codec, "iamf") == 0 && track->seek_preroll > sh->seek_preroll)
         sh->seek_preroll = track->seek_preroll;
 
-    demux_add_sh_stream(demuxer, sh);
+    if (strcmp(codec, "opy") == 0) {
+        // Units may be shorter than what a timestamp can tell apart.
+        sh->pts_error = sh_a->native_tb_num / (double)sh_a->native_tb_den;
+        add_presentations(demuxer, track, sh);
+    } else {
+        demux_add_sh_stream(demuxer, sh);
+    }
 
     return 0;
 
@@ -2461,7 +2679,7 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
         }
         if (id == MATROSKA_ID_CLUSTER) {
             MP_DBG(demuxer, "|+ found cluster\n");
-            mkv_d->cluster_start = start_pos;
+            mkv_d->cluster_start = mkv_d->first_cluster = start_pos;
             break;
         }
         int res = read_header_element(demuxer, id, start_pos);
@@ -2497,6 +2715,10 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
         only_cue = only_cue < 0 && elem->id == MATROSKA_ID_CUES;
     }
 
+    // The cues may state a CodecState, which counts from the first packet on.
+    if (has_opy_track(mkv_d))
+        only_cue = 0;
+
     // If there's only 1 needed element, and it's the cues, defer reading.
     if (only_cue == 1) {
         // Read cues when they are needed, to avoid seeking on opening.
@@ -2504,6 +2726,7 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
     } else {
         // Read them by ascending position to reduce unneeded seeks.
         // O(n^2) because the number of elements is very low.
+        bool bad_cues = false;
         while (1) {
             struct header_elem *lowest = NULL;
             for (int n = 0; n < mkv_d->num_headers; n++) {
@@ -2517,9 +2740,16 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
             if (!lowest)
                 break;
 
-            if (read_deferred_element(demuxer, lowest) < 0)
-                return -1;
+            if (read_deferred_element(demuxer, lowest) < 0) {
+                if (lowest->id != MATROSKA_ID_CUES)
+                    return -1;
+                bad_cues = true;
+            }
         }
+        // OPY plays without an index too, and no other demuxer takes over. (The
+        // tracks may come after the cues.)
+        if (bad_cues && !has_opy_track(mkv_d))
+            return -1;
     }
 
     if (!stream_seek(s, start_pos)) {
@@ -3022,6 +3252,24 @@ exit:
     return res;
 }
 
+// How long a block of a long_blocks track may last, in nanoseconds. Only the
+// stream knows: DefaultDuration and BlockDuration may be missing, wrong, or
+// rounded to nothing. Assuming too much only costs the decoding of a block that
+// is then cut off, so take a second if a header can not be read.
+static int64_t long_block_span(mkv_track_t *track)
+{
+    return track->long_block_span > 0 ? track->long_block_span : 1000000000;
+}
+
+// Whether a block that starts before the target of a seek lasts beyond it. With
+// long blocks, starting at the first one after the target would leave up to
+// their whole length without sound.
+static bool block_reaches_target(mkv_demuxer_t *mkv_d, struct block_info *block)
+{
+    return block->track->long_blocks &&
+           block->timecode > mkv_d->long_blocks_from - long_block_span(block->track);
+}
+
 static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
 {
     mkv_demuxer_t *mkv_d = (mkv_demuxer_t *) demuxer->priv;
@@ -3033,8 +3281,21 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
     struct sh_stream *stream = track->stream;
     bool use_this_block = tc >= mkv_d->skip_to_timecode;
 
-    if (!demux_stream_is_selected(stream))
+    if (!track_is_selected(track))
         return 0;
+
+    if (track->long_blocks && track->codec_state &&
+        block_info->filepos >= track->codec_state_pos)
+    {
+        // The blocks from here on need the new state. Those before still play.
+        if (!track->codec_state_reported) {
+            MP_ERR(demuxer, "Track %u: CodecState is not supported with '%s'; "
+                   "the track can not be played to its end.\n",
+                   track->tnum, track->codec_id);
+        }
+        track->codec_state_reported = true;
+        return 0;
+    }
 
     current_pts = tc / 1e9 - track->codec_delay;
 
@@ -3048,6 +3309,8 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
     }
 
     if (track->type == MATROSKA_TRACK_AUDIO) {
+        if (!use_this_block)
+            use_this_block = block_reaches_target(mkv_d, block_info);
         if (mkv_d->a_skip_to_keyframe)
             use_this_block &= keyframe;
     } else if (track->type == MATROSKA_TRACK_SUBTITLE) {
@@ -3120,8 +3383,10 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
                 // so applying it here would trim the end twice. CodecDelay
                 // is still subtracted from the timestamps above: it only
                 // places the first kept sample at 0, as for Opus.
+                // OPY units have no sample too many.
                 double padding = block_info->discardpadding / 1e9 * srate;
-                if (strcmp(stream->codec->codec, "iamf") == 0)
+                if (strcmp(stream->codec->codec, "iamf") == 0 ||
+                    track->long_blocks)
                     padding = 0;
                 demux_packet_set_padding(dp, 0, padding);
                 mkv_d->a_skip_preroll = 0;
@@ -3136,7 +3401,19 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
                 }
             }
 
-            mkv_parse_and_add_packet(demuxer, track, dp);
+            if (track->num_presentations) {
+                for (int n = 0; n < track->num_presentations; n++) {
+                    struct sh_stream *sh = track->presentations[n];
+                    if (demux_stream_is_selected(sh)) {
+                        // (shares the data)
+                        add_packet(demuxer, sh,
+                                   demux_copy_packet(demuxer->packet_pool, dp));
+                    }
+                }
+                talloc_free(dp);
+            } else {
+                mkv_parse_and_add_packet(demuxer, track, dp);
+            }
             talloc_free_children(track->parser_tmp);
             filepos += data->size;
         }
@@ -3180,6 +3457,12 @@ static int read_block_group(demuxer_t *demuxer, int64_t end,
 
         case MATROSKA_ID_BLOCK:
             if (read_block(demuxer, end, block) < 0)
+                goto error;
+            break;
+
+        case MATROSKA_ID_CODECSTATE:
+            block->codec_state = true;
+            if (ebml_read_skip(demuxer->log, end, s) != 0)
                 goto error;
             break;
 
@@ -3315,6 +3598,9 @@ static int read_next_block_into_queue(demuxer_t *demuxer)
     MP_ASSERT_UNREACHABLE();
 
 add_block:
+    // Whoever reads this block, and whether it is played or not.
+    if (block.codec_state)
+        note_codec_state(block.track, block.filepos);
     index_block(demuxer, &block);
     MP_TARRAY_APPEND(mkv_d, mkv_d->blocks, mkv_d->num_blocks, block);
     return 1;
@@ -3414,6 +3700,40 @@ static int create_index_until(struct demuxer *demuxer, int64_t timecode)
     return 0;
 }
 
+// Reading will begin at the cluster at seek_pos, for a picture that starts at
+// `start` (nanoseconds). If the long audio block that plays there may be in an
+// earlier cluster, return the position of one that comes before it.
+static uint64_t seek_pos_for_long_blocks(struct demuxer *demuxer,
+                                         int64_t start, uint64_t seek_pos)
+{
+    struct mkv_demuxer *mkv_d = demuxer->priv;
+
+    int64_t span = 0;
+    for (int n = 0; n < mkv_d->num_tracks; n++) {
+        mkv_track_t *track = mkv_d->tracks[n];
+        if (track->long_blocks && track_is_selected(track))
+            span = MPMAX(span, long_block_span(track));
+    }
+    if (!span)
+        return seek_pos;
+
+    // The cues name clusters. The last one that starts before any block of
+    // interest does; failing that, the first cluster of the file.
+    // (5 ms more, for what demux_mkv_seek() adds to the target.)
+    int64_t latest = start - span - INT64_C(5000000);
+    int64_t best_tc = INT64_MIN;
+    uint64_t best = mkv_d->first_cluster;
+    for (size_t i = 0; i < mkv_d->num_indexes; i++) {
+        struct mkv_index *cur = &mkv_d->indexes[i];
+        int64_t tc = cur->timecode * mkv_d->tc_scale;
+        if (tc <= latest && tc > best_tc) {
+            best_tc = tc;
+            best = cur->filepos;
+        }
+    }
+    return best ? MPMIN(best, seek_pos) : seek_pos;
+}
+
 static struct mkv_index *seek_with_cues(struct demuxer *demuxer, int seek_id,
                                         int64_t target_timecode, int flags)
 {
@@ -3481,6 +3801,8 @@ static struct mkv_index *seek_with_cues(struct demuxer *demuxer, int seek_id,
             if (prev_target)
                 seek_pos = prev_target;
         }
+        int64_t start = MPMIN(index->timecode * mkv_d->tc_scale, target_timecode);
+        seek_pos = seek_pos_for_long_blocks(demuxer, start, seek_pos);
 
         mkv_d->cluster_end = 0;
         stream_seek(demuxer->stream, seek_pos);
@@ -3498,7 +3820,7 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
     mkv_seek_reset(demuxer);
     for (int i = 0; i < mkv_d->num_tracks; i++) {
         mkv_track_t *track = mkv_d->tracks[i];
-        if (demux_stream_is_selected(track->stream)) {
+        if (track_is_selected(track)) {
             st_active[track->stream->type] = true;
             if (track->type == MATROSKA_TRACK_VIDEO)
                 v_tnum = track->tnum;
@@ -3507,12 +3829,21 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
         }
     }
 
+    // Whether something cuts what a long block plays before the target: the
+    // player if the seek is exact, or else the start of the picture. Playback
+    // backwards takes the first block returned for the one at the target.
+    bool trimmed = !(flags & SEEK_LAST_BLOCK) &&
+                   (st_active[STREAM_VIDEO] ||
+                    ((flags & SEEK_HR) && !(flags & SEEK_UNTRIMMED)));
+
     mkv_d->subtitle_preroll = NUM_SUB_PREROLL_PACKETS;
     int preroll_opt = mkv_d->opts->subtitle_preroll;
     if (preroll_opt == 1 || (preroll_opt == 2 && mkv_d->index_has_durations))
         flags |= SEEK_HR;
     if (!st_active[STREAM_SUB])
         flags &= ~SEEK_HR;
+
+    double exact_pts = seek_pts;
 
     // Adjust the target a little bit to catch cases where the target position
     // specifies a keyframe with high, but not perfect, precision.
@@ -3573,6 +3904,16 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
                 mkv_d->cluster_end = size;
             }
         }
+    }
+
+    // The adjustment above must not lose the end of the block that lasts until
+    // just after the target.
+    mkv_d->long_blocks_from = mkv_d->skip_to_timecode;
+    if (!trimmed) {
+        mkv_d->long_blocks_from = INT64_MAX; // start at the keyframe found
+    } else if (!(flags & SEEK_FACTOR)) {
+        mkv_d->long_blocks_from = MPMIN(mkv_d->long_blocks_from,
+                                        llrint(MPCLAMP(exact_pts, 0, 1e9) * 1e9));
     }
 
     mkv_d->v_skip_to_keyframe = st_active[STREAM_VIDEO];

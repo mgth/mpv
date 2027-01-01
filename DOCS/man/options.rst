@@ -718,7 +718,7 @@ Playback Control
     frames (see ``--audio-backward-overlap``). On the other hand, it requires
     a larger reversal buffer, and could make playback less smooth due to
     breaking pipelining (e.g. by decoding a lot, and then doing nothing for a
-    while).
+    while). OPY audio always uses 1, since its packets are long.
 
     It probably never makes sense to set ``--video-backward-batch``. But in
     theory, it could help with intra-only video codecs by reducing backstep

@@ -82,6 +82,7 @@ sources = files(
     'common/common.c',
     'common/encode_lavc.c',
     'common/msg.c',
+    'common/opy_header.c',
     'common/playlist.c',
     'common/recorder.c',
     'common/stats.c',

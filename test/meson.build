@@ -105,6 +105,11 @@ test('format', format)
 language = executable('language', files('language.c'), include_directories: incdir, link_with: test_utils)
 test('language', language)
 
+opy_header = executable('opy-header', files('opy_header.c'),
+                        objects: libmpv.extract_objects('common/opy_header.c'),
+                        include_directories: incdir, link_with: test_utils)
+test('opy-header', opy_header)
+
 codepoint_width = executable('codepoint-width', files('codepoint_width.c'),
                              objects: libmpv.extract_objects('misc/codepoint_width.c'),
                              include_directories: incdir, link_with: test_utils)

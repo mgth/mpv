@@ -59,6 +59,12 @@ struct sh_stream {
     bool missing_timestamps;
 
     double seek_preroll;
+    // Exact seeks only: by how much a packet that plays at some time may have a
+    // timestamp that is too late, or the same as the one before it.
+    double pts_error;
+    // In a timeline: the stream of a file that this one was made from, which has
+    // the language that the file states. NULL elsewhere.
+    struct sh_stream *source;
 
     // stream is a picture (such as album art)
     struct demux_packet *attached_picture;
@@ -114,6 +120,9 @@ struct mp_codec_params {
     int bitrate; // compressed bits/sec
     int block_align;
     struct replaygain_data *replaygain_data;
+    // OPY: which presentation of the stream to decode, from 1 on.
+    // 0: not chosen, the default one plays.
+    int presentation;
 
     // STREAM_VIDEO
     bool avi_dts;         // use DTS timing; first frame and DTS is 0

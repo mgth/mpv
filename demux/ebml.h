@@ -61,6 +61,10 @@ struct ebml_parse_ctx {
     void *talloc_ctx;
     bool has_errors;
     bool no_error_messages;
+    // The n_ fields of elements allowed once that are there more often, whether
+    // they could be read or not.
+    int **repeated;
+    int num_repeated;
 };
 
 #include "ebml_types.h"

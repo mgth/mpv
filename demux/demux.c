@@ -1041,6 +1041,17 @@ void demux_add_sh_stream(struct demuxer *demuxer, struct sh_stream *sh)
     mp_mutex_unlock(&in->lock);
 }
 
+// For demuxer implementations only. The stream may be in use already.
+void demux_raise_pts_error(struct demuxer *demuxer, struct sh_stream *sh,
+                           double pts_error)
+{
+    struct demux_internal *in = demuxer->in;
+    mp_assert(demuxer == in->d_thread);
+    mp_mutex_lock(&in->lock);
+    sh->pts_error = MPMAX(sh->pts_error, pts_error);
+    mp_mutex_unlock(&in->lock);
+}
+
 // Return a stream with the given index. Since streams can only be added during
 // the lifetime of the demuxer, it is guaranteed that an index within the valid
 // range [0, demux_get_num_stream()) always returns a valid sh_stream pointer,
@@ -1443,6 +1454,9 @@ static void find_backward_restart_pos(struct demux_stream *ds)
     // Number of renderable keyframes to return to user.
     // (Excludes preroll, which is decoded by user, but then discarded.)
     int batch = MPMAX(in->d_user->opts->back_batch[ds->type], 1);
+    // One OPY unit can last a second. Several may not fit the reversal buffer.
+    if (ds->sh->codec->codec && strcmp(ds->sh->codec->codec, "opy") == 0)
+        batch = 1;
     // Number of keyframes to return to the user in total.
     int total = batch + ds->back_preroll;
 
@@ -3623,6 +3637,8 @@ static struct demux_packet *find_seek_target(struct demux_queue *queue,
                                              double pts, int flags)
 {
     pts -= queue->ds->sh->seek_preroll;
+    if (flags & SEEK_HR)
+        pts -= queue->ds->sh->pts_error;
 
     struct demux_packet *start = search_index(queue, pts);
     if (!start)
@@ -3865,7 +3881,7 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
         switch_to_fresh_cache_range(in);
 
         in->seeking = true;
-        in->seek_flags = flags;
+        in->seek_flags = flags | (set_backwards ? SEEK_LAST_BLOCK : 0);
         in->seek_pts = seek_pts;
     }
 
