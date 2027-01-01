@@ -47,6 +47,7 @@ struct segment {
 // exposed by demux_timeline.)
 struct virtual_stream {
     struct sh_stream *sh;       // stream exported by demux_timeline
+    struct sh_stream *layout;   // what it was made from, before EDL metadata
     bool selected;              // ==demux_stream_is_selected(sh)
     int eos_packets;            // deal with b-frame delay
     struct virtual_source *src; // group this stream is part of
@@ -171,22 +172,23 @@ static void associate_streams(struct demuxer *demuxer,
 
             for (int i = 0; i < src->num_streams && !seg->stream_map[n]; i++) {
                 struct virtual_stream *vs = src->streams[i];
-                if (other || sh->type != vs->sh->type ||
+                struct sh_stream *to = vs->layout;
+                if (other || sh->type != to->type ||
                     target_stream_used(seg, vs))
                     continue;
                 if ((pass == ID_AND_LANG || pass == ID_AND_MATCH || pass == ID) &&
-                    !same_id(sh, vs->sh))
+                    !same_id(sh, to))
                     continue;
                 if ((pass == ID_AND_LANG || pass == LANG) &&
-                    !same_lang(sh, vs->sh))
+                    !same_lang(sh, to))
                     continue;
                 if ((pass == ID_AND_MATCH || pass == MATCH) &&
-                    !match_lang(sh, vs->sh))
+                    !match_lang(sh, to))
                     continue;
                 if ((pass == LANG || pass == MATCH) &&
-                    !is_opy(sh) && !is_opy(vs->sh))
+                    !is_opy(sh) && !is_opy(to))
                     continue;
-                if (other_lang(sh, vs->sh))
+                if (other_lang(sh, to))
                     continue;
                 other = vs;
             }
@@ -633,6 +635,7 @@ static bool add_tl(struct demuxer *demuxer, struct timeline_par *tl)
     }
     for (int n = 0; n < num_streams; n++) {
         struct sh_stream *new = NULL;
+        struct sh_stream *sh = NULL;
 
         if (tl->delay_open) {
             struct sh_stream *tsh = tl->sh_meta[n];
@@ -642,7 +645,7 @@ static bool add_tl(struct demuxer *demuxer, struct timeline_par *tl)
             demuxer->is_network = true;
             demuxer->is_streaming = true;
         } else {
-            struct sh_stream *sh = demux_get_stream(meta, n);
+            sh = demux_get_stream(meta, n);
             new = demux_alloc_sh_stream(sh->type);
             apply_meta(new, sh);
             new->codec = sh->codec;
@@ -656,6 +659,7 @@ static bool add_tl(struct demuxer *demuxer, struct timeline_par *tl)
         *vs = (struct virtual_stream){
             .src = src,
             .sh = new,
+            .layout = sh ? sh : new,
         };
         MP_TARRAY_APPEND(p, p->streams, p->num_streams, vs);
         mp_assert(demux_get_stream(demuxer, p->num_streams - 1) == new);
