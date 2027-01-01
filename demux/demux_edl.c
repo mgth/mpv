@@ -406,18 +406,13 @@ static void resolve_timestamps(struct tl_part *part, struct demuxer *demuxer)
         part->offset = demuxer->start_time;
 }
 
-// The number of streams, those that come from one track of the file taken together.
+// The number of streams, those of one OPY track taken together: of its
+// presentations, only the first one counts.
 static int count_tracks(struct demuxer *d)
 {
     int tracks = 0;
-    for (int n = 0; n < demux_get_num_stream(d); n++) {
-        bool seen = false;
-        for (int i = 0; i < n && !seen; i++) {
-            seen = demux_get_stream(d, i)->ff_index ==
-                   demux_get_stream(d, n)->ff_index;
-        }
-        tracks += !seen;
-    }
+    for (int n = 0; n < demux_get_num_stream(d); n++)
+        tracks += demux_get_stream(d, n)->codec->presentation <= 1;
     return tracks;
 }
 
