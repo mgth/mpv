@@ -99,6 +99,8 @@ struct demux_opts {
                                     // (simplifies syncing multiple reader threads)
 #define SEEK_UNTRIMMED (1 << 7)     // even with SEEK_HR, nothing cuts what comes
                                     // before the target
+#define SEEK_LAST_BLOCK (1 << 8)    // start at the block that plays at the
+                                    // target: set for demuxers by SEEK_SATAN
 
 // Strictness of the demuxer open format check.
 // demux.c will try by default: NORMAL, UNSAFE (in this order)

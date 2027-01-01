@@ -3878,7 +3878,7 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
         switch_to_fresh_cache_range(in);
 
         in->seeking = true;
-        in->seek_flags = flags;
+        in->seek_flags = flags | (set_backwards ? SEEK_LAST_BLOCK : 0);
         in->seek_pts = seek_pts;
     }
 

@@ -506,7 +506,7 @@ static void d_seek(struct demuxer *demuxer, double seek_pts, int flags)
     struct priv *p = demuxer->priv;
 
     seek_pts = seek_pts * ((flags & SEEK_FACTOR) ? p->duration : 1);
-    flags &= SEEK_FORWARD | SEEK_HR | SEEK_UNTRIMMED;
+    flags &= SEEK_FORWARD | SEEK_HR | SEEK_UNTRIMMED | SEEK_LAST_BLOCK;
     if (!(flags & SEEK_HR))
         flags |= SEEK_UNTRIMMED; // switch_segment() adds SEEK_HR
 
