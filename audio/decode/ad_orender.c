@@ -923,9 +923,11 @@ static bool find_held_end(struct mp_filter *da, struct priv *p)
         p->sample_rate > 0)
     {
         int64_t overlap = llrint((p->units_end - next) * p->sample_rate);
-        /* If the next one starts before this one even does, there is nothing
-         * right to do: what it overlaps has been played. place_unit() warns. */
-        if (overlap > 0 && next >= p->unit_pts - p->pts_tolerance) {
+        /* If the next one starts before this one even does, by either clock,
+         * there is nothing right to do: what it overlaps has been played.
+         * place_unit() warns. */
+        if (overlap > 0 &&
+            next >= MPMIN(p->unit_pts, p->unit_block) - p->pts_tolerance) {
             /* What is still to come of this unit moves both ends that
              * follows_on() looks at. Where the next one is past the reach of the
              * first of them, that may bring it within. */
