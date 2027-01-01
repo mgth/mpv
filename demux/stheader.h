@@ -62,6 +62,9 @@ struct sh_stream {
     // Exact seeks only: by how much a packet that plays at some time may have a
     // timestamp that is too late, or the same as the one before it.
     double pts_error;
+    // In a timeline: the stream of a file that this one was made from, which has
+    // the language that the file states. NULL elsewhere.
+    struct sh_stream *source;
 
     // stream is a picture (such as album art)
     struct demux_packet *attached_picture;
