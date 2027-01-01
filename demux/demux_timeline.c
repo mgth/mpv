@@ -17,7 +17,6 @@
 
 #include <assert.h>
 #include <limits.h>
-#include <strings.h>
 
 #include "common/common.h"
 #include "common/msg.h"
@@ -112,12 +111,15 @@ static bool same_id(struct sh_stream *a, struct sh_stream *b)
            a->demuxer_id == b->demuxer_id;
 }
 
+// The same, region included, however it is written ("fr", "fra").
 static bool same_lang(struct sh_stream *a, struct sh_stream *b)
 {
-    return a->lang && b->lang && strcasecmp(a->lang, b->lang) == 0;
+    return a->lang && b->lang &&
+           mp_match_lang((char *[]){a->lang, NULL}, b->lang) == INT_MAX &&
+           mp_match_lang((char *[]){b->lang, NULL}, a->lang) == INT_MAX;
 }
 
-// The same, however it is written ("fr", "fra"), and regions left aside.
+// The same, regions left aside.
 static bool match_lang(struct sh_stream *a, struct sh_stream *b)
 {
     return a->lang && b->lang &&
@@ -156,7 +158,7 @@ static void associate_streams(struct demuxer *demuxer,
     // also takes one with its language and another ID, before a stream that
     // states no language gets that one for its ID.
     // By default pick the first matching stream that is left.
-    enum { ID_AND_LANG, ID_AND_MATCH, LANG, MATCH, ID, TYPE, NUM_PASSES };
+    enum { ID_AND_LANG, LANG, ID_AND_MATCH, MATCH, ID, TYPE, NUM_PASSES };
     for (int pass = 0; pass < NUM_PASSES; pass++) {
         for (int n = 0; n < num_streams; n++) {
             struct sh_stream *sh = demux_get_stream(seg->d, n);
@@ -167,7 +169,8 @@ static void associate_streams(struct demuxer *demuxer,
                 if (other || sh->type != vs->sh->type ||
                     target_stream_used(seg, vs))
                     continue;
-                if ((pass <= ID_AND_MATCH || pass == ID) && !same_id(sh, vs->sh))
+                if ((pass == ID_AND_LANG || pass == ID_AND_MATCH || pass == ID) &&
+                    !same_id(sh, vs->sh))
                     continue;
                 if ((pass == ID_AND_LANG || pass == LANG) &&
                     !same_lang(sh, vs->sh))
