@@ -133,6 +133,7 @@ typedef struct mkv_track {
     double codec_delay;
     double seek_preroll;   // SeekPreRoll, seconds (0 when absent)
     bool scaled_timestamps; // TrackTimestampScale other than 1
+    bool ambiguous;         // an element that says how to read it is repeated
 
     // Audio whose blocks last long (a second is usual) and carry their own
     // exact length: a seek must return the block that began before its target
@@ -210,6 +211,7 @@ typedef struct mkv_demuxer {
     mkv_track_t **tracks;
     int num_tracks;
     int num_extra_streams;      // beyond the first one of each track
+    bool has_info;
 
     struct ebml_tags *tags;
 
@@ -483,6 +485,7 @@ static int demux_mkv_read_info(demuxer_t *demuxer)
     struct ebml_parse_ctx parse_ctx = {demuxer->log};
     if (ebml_read_element(s, &parse_ctx, &info, &ebml_info_desc) < 0)
         return -1;
+    mkv_d->has_info = true;
     if (info.muxing_app)
         MP_DBG(demuxer, "| + muxing app: %s\n", info.muxing_app);
     if (info.writing_app)
@@ -1028,6 +1031,8 @@ static void parse_trackentry(struct demuxer *demuxer,
         track->seek_preroll = entry->seek_pre_roll / 1e9;
     if (entry->n_track_timecode_scale)
         track->scaled_timestamps = entry->track_timecode_scale != 1.0;
+    track->ambiguous = entry->n_track_number > 1 || entry->n_codec_id > 1 ||
+                       entry->n_codec_private > 1 || entry->n_track_timecode_scale > 1;
 
     if (entry->n_block_addition_mapping) {
         parse_block_addition_mapping(demuxer, track,
@@ -1147,7 +1152,7 @@ static int demux_mkv_read_cues(demuxer_t *demuxer)
 
     for (int i = 0; i < cues.n_cue_point; i++) {
         struct ebml_cue_point *cuepoint = &cues.cue_point[i];
-        if (cuepoint->n_cue_time != 1 || !cuepoint->n_cue_track_positions) {
+        if (!cuepoint->n_cue_time || !cuepoint->n_cue_track_positions) {
             MP_WARN(demuxer, "Malformed CuePoint element\n");
             goto done;
         }
@@ -1516,7 +1521,7 @@ static int demux_mkv_read_seekhead(demuxer_t *demuxer)
     }
     for (int i = 0; i < seekhead.n_seek; i++) {
         struct ebml_seek *seek = &seekhead.seek[i];
-        if (seek->n_seek_id != 1 || seek->n_seek_position != 1) {
+        if (!seek->n_seek_id || !seek->n_seek_position) {
             MP_WARN(demuxer, "Invalid SeekHead entry\n");
             continue;
         }
@@ -2284,6 +2289,12 @@ static int demux_mkv_open_audio(demuxer_t *demuxer, mkv_track_t *track)
         if (track->scaled_timestamps) {
             MP_ERR(demuxer, "Track %u: TrackTimestampScale is not supported "
                    "with '%s'.\n", track->tnum, track->codec_id);
+            sh_a->codec = NULL;
+            goto error;
+        }
+        if (track->ambiguous || !mkv_d->has_info) {
+            MP_ERR(demuxer, "Track %u: %s.\n", track->tnum, track->ambiguous ?
+                   "repeated elements in its description" : "the file has no Info");
             sh_a->codec = NULL;
             goto error;
         }

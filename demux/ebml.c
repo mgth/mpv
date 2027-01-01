@@ -483,6 +483,7 @@ static void ebml_parse_element(struct ebml_parse_ctx *ctx, void *target,
                     "%x %s (size: %"PRIu64"). Only one allowed. Ignoring.\n",
                     id, ed->name, length);
             ctx->has_errors = true;
+            *countptr += 1; // (still counted)
             data += length;
             continue;
         }
