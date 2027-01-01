@@ -1454,6 +1454,9 @@ static void find_backward_restart_pos(struct demux_stream *ds)
     // Number of renderable keyframes to return to user.
     // (Excludes preroll, which is decoded by user, but then discarded.)
     int batch = MPMAX(in->d_user->opts->back_batch[ds->type], 1);
+    // One OPY unit can last a second. Several may not fit the reversal buffer.
+    if (ds->sh->codec->codec && strcmp(ds->sh->codec->codec, "opy") == 0)
+        batch = 1;
     // Number of keyframes to return to the user in total.
     int total = batch + ds->back_preroll;
 
