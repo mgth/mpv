@@ -174,10 +174,19 @@ static void associate_streams(struct demuxer *demuxer,
     // ID is supposedly useful and preferable for ordered chapters.
     // Several OPY streams may have the same ID, if one track holds several
     // languages. Such a stream takes the one with its language before all that,
-    // OPY if there is one, and never one with another language.
-    enum { ID_AND_LANG, LANG, ID_AND_MATCH, MATCH, MIXED_LANG, MIXED_MATCH, ANY,
-           NUM_PASSES };
-    for (int pass = 0; pass < NUM_PASSES; pass++) {
+    // and never one with another language. If there is OPY, audio is matched by
+    // language: OPY with OPY, then the other formats with each other, then both.
+    enum { ID_AND_LANG, LANG, ID_AND_MATCH, MATCH, NUM_RULES };
+    static const int opy_counts[] = {2, 0, 1};
+    const int any = NUM_RULES * MP_ARRAY_SIZE(opy_counts);
+    bool has_opy = false;
+    for (int n = 0; n < num_streams; n++)
+        has_opy |= is_opy(demux_get_stream(seg->d, n));
+    for (int n = 0; n < src->num_streams; n++)
+        has_opy |= is_opy(src->streams[n]->sh);
+
+    for (int pass = has_opy ? 0 : any; pass <= any; pass++) {
+        int rule = pass < any ? pass % NUM_RULES : -1;
         for (int n = 0; n < num_streams; n++) {
             struct sh_stream *exported = demux_get_stream(seg->d, n);
             struct sh_stream *sh = get_source(exported);
@@ -188,17 +197,16 @@ static void associate_streams(struct demuxer *demuxer,
                 struct sh_stream *to = get_source(vs->sh);
                 if (sh->type != to->type || target_stream_used(seg, vs))
                     continue;
-                int num_opy = is_opy(sh) + is_opy(to);
-                if (pass != ANY && (other || num_opy < (pass < MIXED_LANG ? 2 : 1)))
+                if (pass < any &&
+                    (other || sh->type != STREAM_AUDIO ||
+                     is_opy(sh) + is_opy(to) != opy_counts[pass / NUM_RULES]))
                     continue;
-                if ((pass == ID_AND_LANG || pass == ID_AND_MATCH) &&
+                if ((rule == ID_AND_LANG || rule == ID_AND_MATCH) &&
                     !same_id(sh, to))
                     continue;
-                if ((pass == ID_AND_LANG || pass == LANG || pass == MIXED_LANG) &&
-                    !same_lang(sh, to))
+                if ((rule == ID_AND_LANG || rule == LANG) && !same_lang(sh, to))
                     continue;
-                if ((pass == ID_AND_MATCH || pass == MATCH || pass == MIXED_MATCH) &&
-                    !match_lang(sh, to))
+                if ((rule == ID_AND_MATCH || rule == MATCH) && !match_lang(sh, to))
                     continue;
                 // What is declared ahead of opening a file may be wrong.
                 if (!src->delay_open && other_lang(sh, to))
