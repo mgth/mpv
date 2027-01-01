@@ -170,14 +170,13 @@ static void associate_streams(struct demuxer *demuxer,
 
     // The stream must always have the same media type. Also, a stream can't be
     // assigned multiple times.
-    // Matching by demuxer ID is supposedly useful and preferable for ordered
-    // chapters, so it comes first, for all streams. Several streams may have the
-    // same ID, if one Matroska track holds several languages. Such a stream takes
-    // the one with its language first, and never one with another language. It
-    // also takes one with its language and another ID, before a stream that
-    // states no language gets that one for its ID.
-    // By default pick the first matching stream that is left.
-    enum { ID_AND_LANG, LANG, ID_AND_MATCH, MATCH, ID, TYPE, NUM_PASSES };
+    // By default pick the first matching stream that is left. Matching by demuxer
+    // ID is supposedly useful and preferable for ordered chapters.
+    // Several OPY streams may have the same ID, if one track holds several
+    // languages. Such a stream takes the one with its language before all that,
+    // OPY if there is one, and never one with another language.
+    enum { ID_AND_LANG, LANG, ID_AND_MATCH, MATCH, MIXED_LANG, MIXED_MATCH, ANY,
+           NUM_PASSES };
     for (int pass = 0; pass < NUM_PASSES; pass++) {
         for (int n = 0; n < num_streams; n++) {
             struct sh_stream *exported = demux_get_stream(seg->d, n);
@@ -187,25 +186,27 @@ static void associate_streams(struct demuxer *demuxer,
             for (int i = 0; i < src->num_streams && !seg->stream_map[n]; i++) {
                 struct virtual_stream *vs = src->streams[i];
                 struct sh_stream *to = get_source(vs->sh);
-                if (other || sh->type != to->type ||
-                    target_stream_used(seg, vs))
+                if (sh->type != to->type || target_stream_used(seg, vs))
                     continue;
-                if ((pass == ID_AND_LANG || pass == ID_AND_MATCH || pass == ID) &&
+                int num_opy = is_opy(sh) + is_opy(to);
+                if (pass != ANY && (other || num_opy < (pass < MIXED_LANG ? 2 : 1)))
+                    continue;
+                if ((pass == ID_AND_LANG || pass == ID_AND_MATCH) &&
                     !same_id(sh, to))
                     continue;
-                if ((pass == ID_AND_LANG || pass == LANG) &&
+                if ((pass == ID_AND_LANG || pass == LANG || pass == MIXED_LANG) &&
                     !same_lang(sh, to))
                     continue;
-                if ((pass == ID_AND_MATCH || pass == MATCH) &&
+                if ((pass == ID_AND_MATCH || pass == MATCH || pass == MIXED_MATCH) &&
                     !match_lang(sh, to))
-                    continue;
-                if ((pass == LANG || pass == MATCH) &&
-                    !is_opy(sh) && !is_opy(to))
                     continue;
                 // What is declared ahead of opening a file may be wrong.
                 if (!src->delay_open && other_lang(sh, to))
                     continue;
-                other = vs;
+                // Of the languages of one track, the first one.
+                if (!other || (same_id(sh, to) &&
+                               !(is_opy(to) && same_id(sh, other->sh))))
+                    other = vs;
             }
 
             if (other) {
